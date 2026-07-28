@@ -26,6 +26,7 @@ class ChunkRecord(TypedDict, total=False):
     key_terms: list[str]
 
     language: str
+    # "status": "in_force", meaning: This legal provision is currently legally effective.
     status: str
     source_file: str
 

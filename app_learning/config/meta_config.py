@@ -441,7 +441,19 @@ if __name__ == "__main__":
 
     """
         version: 1.0
-        all ES fields: ['chunk_id', 'parent_id', 'law_id', 'law_title', 'chapter_number', 'chapter_title', 'article_number', 'article_title', 'paragraph_start', 'paragraph_end', 'record_type', 'content_type', 'key_terms', 'language', 'status', 'source_file', 'text']
+        all ES fields: ['chunk_id',
+         'parent_id', 'law_id', 
+         'law_title', 
+         'chapter_number',
+          'chapter_title', 
+          'article_number', 
+          'article_title', 
+          'paragraph_start', 
+          'paragraph_end', 
+          'record_type', 
+          'content_type', 
+          'key_terms', 
+          'language', 'status', 'source_file', 'text']
         all Milvus fields: ['chunk_id', 'parent_id', 'law_id', 'chapter_number', 'article_number', 'record_type', 'content_type', 'key_terms', 'language', 'status', 'dense_vector']
         ES searchable fields: ['law_id', 'law_title^2', 'chapter_title^2', 'article_number^4', 'article_title^4', 'paragraph_start', 'paragraph_end', 'key_terms^2.5', 'text']
         Milvus vector fields: ['dense_vector']

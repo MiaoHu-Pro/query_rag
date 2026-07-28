@@ -3,12 +3,14 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from app_learning.import_process.agent.state import ImportGraphState, ChunkRecord
 from app_learning.core.logger import logger
+from app_learning.utils.task_utils import add_running_task, add_done_task
 
 
 CHILD_TARGET_TOKENS = 650
@@ -54,6 +56,13 @@ def step_1_get_content(state: ImportGraphState) -> tuple[str, str]:
         logger.error("[step_1_get_content] empty Markdown content; cannot split document.")
         raise ValueError("md_content is empty and md_path could not be read.")
 
+    """
+     It normalizes all line endings to \n.
+    
+      - \r\n: Windows line ending → \n
+      - \r: old Mac line ending → \n
+      - \n: Linux/macOS line ending, unchanged
+    """
     md_content = md_content.replace("\r\n", "\n").replace("\r", "\n")
     file_title = state.get("file_title") or _file_title_from_state(state)
     return md_content, file_title
@@ -520,57 +529,145 @@ def _make_annex_records(context: LegalContext, annex_title: str, annex_body: str
 
 
 def step_2_split_law_document(md_content: str, context: LegalContext) -> list[ChunkRecord]:
-    """Split a law Markdown document into legal parent and child records."""
+    """
+    Parse one Markdown law document and create structure-aware RAG records.
+
+    This function is the main structural parsing step. It scans the Markdown
+    from top to bottom and recognizes the major legal units supported by this
+    module:
+
+    - a ``Whereas:`` section, which is converted into recital records;
+    - chapter/title/part headings, whose metadata is attached to later Articles;
+    - Article headings, which become Article parent and child records;
+    - Annex headings, which become Annex parent and child records.
+
+    The helper functions called below perform the finer splitting. For example,
+    ``_make_article_records`` creates the complete Article parent and divides its
+    body into legally meaningful child chunks such as numbered paragraphs,
+    groups of lettered points, or definition groups. Therefore, this function
+    finds the high-level section boundaries; it does not split legal sentences.
+
+    Args:
+        md_content: Complete Markdown text of one law or regulation.
+        context: Document-level metadata shared by every generated record,
+            including ``law_id``, title, source file, language, and status.
+
+    Returns:
+        A flat list containing both parent and child records. Parent-child
+        relationships are represented by the records' ``parent_id`` values.
+        The original legal order is preserved in the list.
+
+    If no recognizable legal structure is found, the whole document is kept as
+    one parent plus one child. This fallback prevents an unusual document from
+    being silently lost during ingestion.
+    """
+
+    # Work with lines because legal headings and numbered units normally begin
+    # on their own lines. Keeping the original order also makes boundary
+    # detection deterministic.
     lines = md_content.split("\n")
+
+    # All generated parent and child records are appended here in source order.
     records: list[ChunkRecord] = []
+
+    # Chapter metadata is parser state: after a chapter heading is found, these
+    # values are copied to every following Article until another chapter begins.
     current_chapter_number = ""
     current_chapter_title = ""
+
+    # Annexes do not always have a usable numeric label, so a sequential index
+    # guarantees stable IDs such as ``law_id:annex_1``.
     annex_index = 0
+
+    # ``index`` is advanced manually because each recognized section consumes a
+    # variable number of lines. After processing a section, it jumps directly to
+    # the first line that belongs to the next section.
     index = 0
 
     while index < len(lines):
         line = lines[index]
 
+        # A "Whereas:" marker introduces the regulation's recitals. Recitals are
+        # explanatory material and must remain separate from operative Articles.
         if _is_whereas_marker(line):
             start = index + 1
             end = start
-            while end < len(lines) and not (_is_chapter_marker(lines[end]) or _article_number(lines[end]) or _is_annex_marker(lines[end])):
+
+            # Collect recital lines until the next top-level legal structure.
+            # ``end`` itself is not included, so that marker is processed again
+            # by the appropriate branch on the next loop iteration.
+            while end < len(lines) and not (_is_chapter_marker(lines[end])
+                                            or _article_number(lines[end])
+                                            or _is_annex_marker(lines[end])):
                 end += 1
+
+            # The helper recognizes individual numbered recitals and creates
+            # recital parents/children without mixing them with Article text.
             records.extend(_make_recital_records(context, lines[start:end]))
             index = end
             continue
 
+        # Chapter, Title, and Part headings provide context for Articles but do
+        # not create standalone records in this implementation.
         chapter_number = _chapter_number(line)
         if chapter_number:
             current_chapter_number = chapter_number
+
+            # Reset the old title immediately: a new chapter may have no title,
+            # and it must not accidentally inherit the previous chapter's title.
             current_chapter_title = ""
             title_index = index + 1
+
+            # Legal Markdown often has blank lines between a chapter number and
+            # its title, so move to the next non-empty line.
             while title_index < len(lines) and not lines[title_index].strip():
                 title_index += 1
+
+            # Accept the next line as the chapter title only when it is ordinary
+            # text, not another legal marker such as an Article or section label.
             if title_index < len(lines) and not _is_structural_marker(lines[title_index]):
                 title_candidate = _strip_heading(lines[title_index])
                 if title_candidate and not SECTION_MARKER_RE.match(title_candidate):
                     current_chapter_title = title_candidate
+
+                    # The title line has been consumed together with the chapter
+                    # marker, so continue scanning after it.
                     index = title_index + 1
                     continue
+
+            # No separate title was found; consume only the chapter marker.
             index += 1
             continue
 
+        # An Article is the normal parent unit for legal retrieval.
         article_number = _article_number(line)
         if article_number:
             title = ""
             title_index = index + 1
+
+            # Skip spacing between ``Article N`` and a possible Article title.
             while title_index < len(lines) and not lines[title_index].strip():
                 title_index += 1
+
+            # By default, the first non-empty line belongs to the Article body.
             body_start = title_index
+
+            # Some source files put a short title after the Article heading.
+            # When the heuristic recognizes one, exclude it from the body and
+            # store it separately as Article metadata.
             if title_index < len(lines) and _looks_like_article_title(lines[title_index]):
                 title = _strip_heading(lines[title_index])
                 body_start = title_index + 1
 
+            # The Article body extends to, but does not include, the next Article,
+            # chapter/title/part marker, or Annex. Internal numbered paragraphs
+            # are intentionally not treated as top-level boundaries here.
             end = body_start
             while end < len(lines) and not (_article_number(lines[end]) or _is_chapter_marker(lines[end]) or _is_annex_marker(lines[end])):
                 end += 1
 
+            # Normalize whitespace before handing the complete Article to the
+            # detailed Article splitter.
             body = _clean_text("\n".join(lines[body_start:end]))
             records.extend(
                 _make_article_records(
@@ -582,26 +679,42 @@ def step_2_split_law_document(md_content: str, context: LegalContext) -> list[Ch
                     body=body,
                 )
             )
+
+            # Resume at the top-level marker that ended this Article.
             index = end
             continue
 
+        # Annexes are stored separately because they may contain tables,
+        # schedules, forms, or technical requirements rather than Article text.
         if _is_annex_marker(line):
             annex_index += 1
             annex_title = _strip_heading(line)
             start = index + 1
             end = start
+
+            # An Annex continues until the next Annex marker or end of document.
+            # Article-like text inside an Annex therefore remains inside it.
             while end < len(lines) and not _is_annex_marker(lines[end]):
                 end += 1
+
+            # The helper creates one complete Annex parent and smaller child
+            # blocks while retaining the same parent ID.
             records.extend(_make_annex_records(context, annex_title, _clean_text("\n".join(lines[start:end])), annex_index))
             index = end
             continue
 
+        # Ignore text outside recognized structures, such as a cover page,
+        # publication metadata, or table of contents. Move forward one line.
         index += 1
 
+    # Safety fallback for Markdown that uses an unsupported layout or contains
+    # no recognizable recital, Article, or Annex headings.
     if not records:
         logger.warning("No legal structure found; falling back to one parent and one child record.")
         parent_id = f"{context.law_id}:document"
         text = _clean_text(md_content)
+
+        # Keep the full source as a retrievable parent record.
         parent = _base_record(context)
         parent.update(
             {
@@ -612,6 +725,10 @@ def step_2_split_law_document(md_content: str, context: LegalContext) -> list[Ch
                 "text": text,
             }
         )
+
+        # Also create a child because downstream embedding/vector-storage stages
+        # operate on child records. ``dict`` makes a separate shallow copy before
+        # changing its ID and record type.
         child = dict(parent)
         child.update(
             {
@@ -621,6 +738,8 @@ def step_2_split_law_document(md_content: str, context: LegalContext) -> list[Ch
         )
         records.extend([parent, child])
 
+    # Records remain in document order and are validated by
+    # ``step_3_refine_chunks`` before they are passed to storage nodes.
     return records
 
 
@@ -700,9 +819,19 @@ def step_4_backup_chunks(state: ImportGraphState, sections: list[dict[str, Any]]
 
 
 def node_document_split(state: ImportGraphState) -> ImportGraphState:
+    # 1. Log entry into the node and mark this task as running.
+    function_name = sys._getframe().f_code.co_name
+    logger.info(f">>> [{function_name}] Started. Current state: {state}")
+    add_running_task(state["task_id"], function_name)
+
     md_content, file_title = step_1_get_content(state)
+
+    logger.info(f"md_content: {md_content[:1000]} and file_title: {file_title}")
+
     context = _build_context(state, md_content, file_title)
+
     chunks = step_2_split_law_document(md_content, context)
+
     chunks = step_3_refine_chunks(chunks)
 
     state["chunks"] = chunks
@@ -714,6 +843,10 @@ def node_document_split(state: ImportGraphState) -> ImportGraphState:
         f"Law document split completed. law_id={context.law_id}, "
         f"parents={parent_count}, children={child_count}, total={len(chunks)}"
     )
+
+    # 2. Log successful completion and move this task from running to done.
+    logger.info(f">>> [{function_name}] Finished. Current state: {state}")
+    add_done_task(state["task_id"], function_name)
     return state
 
 
@@ -814,5 +947,5 @@ def test_node_document_split_with_md_img_example() -> None:
 
 
 if __name__ == "__main__":
-    test_node_document_split()
+    # test_node_document_split()
     test_node_document_split_with_md_img_example()
