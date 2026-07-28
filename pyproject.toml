@@ -5,6 +5,7 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "elasticsearch==8.19.3",
     "fastapi>=0.140.0",
     "flagembedding>=1.4.0",
     "grandalf>=0.8",
@@ -17,6 +18,7 @@ dependencies = [
     "modelscope>=1.38.1",
     "neo4j>=6.2.0",
     "numpy>=2.4.6",
+    "omegaconf>=2.3.1",
     "pandas>=3.0.5",
     "pydantic>=2.10.6",
     "pymilvus>=3.0.0",

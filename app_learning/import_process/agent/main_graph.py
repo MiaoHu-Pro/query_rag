@@ -1,14 +1,18 @@
+import uuid
+
 from dotenv import load_dotenv
 from langgraph.graph import StateGraph, END, START
 from app_learning.core.logger import logger
 from app_learning.import_process.agent.state import ImportGraphState, create_default_state
 from app_learning.import_process.agent.nodes.node_entry import node_entry  # 入口节点：初始化参数、校验输入
 from app_learning.import_process.agent.nodes.node_pdf_to_md import node_pdf_to_md  # PDF转MD：解析PDF文件为markdown格式
-from app_learning.import_process.agent.nodes.node_md_img import node_md_img  # MD图片处理：提取/下载markdown中的图片、修复图片路径
+from app_learning.import_process.agent.nodes.node_md_img_process import node_md_img  # MD图片处理：提取/下载markdown中的图片、修复图片路径
 from app_learning.import_process.agent.nodes.node_document_split import node_document_split  # 文档分块：将长文档切分为符合模型要求的小片段
-from app_learning.import_process.agent.nodes.node_item_name_recognition import node_item_name_recognition  # 项目名识别：从分块中提取核心项目名称（业务定制化）
+from app_learning.import_process.agent.nodes.node_key_terms_extraction import node_key_terms_extraction  # 项目名识别：从分块中提取核心项目名称（业务定制化）
 from app_learning.import_process.agent.nodes.node_bge_embedding import node_bge_embedding  # BGE向量化：将文本分块转换为向量表示（适配Milvus向量库）
+from app_learning.import_process.agent.nodes.node_import_es import node_import_es
 from app_learning.import_process.agent.nodes.node_import_milvus import node_import_milvus  # 导入Milvus：将向量数据写入Milvus向量数据库
+from app_learning.utils import draw_mermaid_png
 
 load_dotenv()
 
@@ -19,7 +23,8 @@ workflow.add_node("node_entry", node_entry)
 workflow.add_node("node_pdf_to_md", node_pdf_to_md)
 workflow.add_node("node_md_img", node_md_img)
 workflow.add_node("node_document_split", node_document_split)
-workflow.add_node("node_item_name_recognition", node_item_name_recognition)
+workflow.add_node("node_key_terms_extraction", node_key_terms_extraction)
+workflow.add_node("node_import_es", node_import_es)
 workflow.add_node("node_bge_embedding", node_bge_embedding)
 workflow.add_node("node_import_milvus", node_import_milvus)
 
@@ -53,21 +58,21 @@ workflow.add_conditional_edges("node_entry",
 
 workflow.add_edge("node_pdf_to_md","node_md_img")
 workflow.add_edge("node_md_img","node_document_split")
-workflow.add_edge("node_document_split","node_item_name_recognition")
-workflow.add_edge("node_item_name_recognition","node_bge_embedding")
+workflow.add_edge("node_document_split","node_key_terms_extraction")
+workflow.add_edge(
+    "node_key_terms_extraction",
+    "node_import_es",
+)
+workflow.add_edge("node_import_es","node_bge_embedding")
 workflow.add_edge("node_bge_embedding","node_import_milvus")
 workflow.add_edge("node_import_milvus",END)
 
 kb_import_app = workflow.compile()
 
-print("kb_import_app agent graph: ")
-print(kb_import_app.get_graph().print_ascii())
-print("=" * 50)
 
-# 打印图的可视化结构，生成更加美观的Mermaid 代码，通过processon 编辑器查看
-print(kb_import_app.get_graph().draw_mermaid())
+from app_learning.utils.draw_mermaid_png import draw_mermaid_png
 
-
+draw_mermaid_png(kb_import_app)
 
 if __name__ == "__main__":
     from app_learning.utils.path_util import PROJECT_ROOT

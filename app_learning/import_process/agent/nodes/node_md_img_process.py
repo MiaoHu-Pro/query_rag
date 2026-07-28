@@ -216,6 +216,10 @@ def find_image_in_md_content(md_content, image_file, context_length: int = 100):
     items = list(pattern.finditer(md_content))
     if not items:
         return None
+
+    # item = items[0]
+    # start, end = item.span()
+
     if item := items[0]:
         start, end = item.span()  # span returns the start and end indexes of the matched image reference.
         # Capture text before the image reference.
@@ -257,6 +261,8 @@ def step_2_scan_images(md_content: str, images_dir_obj: Path) -> List[Tuple[str,
         if not content_data:
             logger.warning(f"Image {image_file} is not referenced in the Markdown content; context is empty.")
             continue
+
+        # Output: [(image_name, image_path, (previous_context, following_context))].
         targets.append((image_file, str(images_dir_obj / image_file), content_data))
 
     return targets
@@ -282,6 +288,17 @@ def step_3_generate_img_summaries(targets, stem):
         # Unpack image name, local image path, and surrounding Markdown context.
         # 1. Apply API rate limiting before calling the model.
         # The configured limit prevents too many requests in a short time window.
+
+        logger.info(f"Processing image {image_file}, its path: {image_path} and context : {context}")
+
+        """
+        for example:
+        Processing image cc5ee1ac24ebb2707d40dc7a234a8b243f55f5bf08fabc683859be6fdf096ffa.jpg, 
+        its path: /local/scratch/mh1f25/python_projects/guigu_ai/guigu_ai_projects/dataset_rag/output/hak180_Product_Safety_Manual/images/cc5ee1ac24ebb2707d40dc7a234a8b243f55f5bf08fabc683859be6fdf096ffa.jpg 
+        and context : ('利的边缘可能导致受伤。\n\n## 为设备选择一个安全的位置\n\n•\t提起本设备时，请使用双手抓稳本设备的两侧。如果抓住的是进纸托板和出纸盒，它们可能会掉下来。必须通过将双手放在本设备下面来搬运本设备。\n\n', '  \n确保本设备的任何部位均未伸出设备所在的桌面或支架。特别是当本设备位于桌面、支架等边缘时，请勿让出纸盒打开。确保本设备位于平整、水平且稳定的表面上，避免震动。不遵守这些预防措施可能导致设备跌落，从')
+        
+        """
+
         apply_api_rate_limit(request_times, max_requests=500)
         # 2. Send the image and prompt to the vision model.
         # 2.1 Get the configured vision model client.
@@ -290,6 +307,7 @@ def step_3_generate_img_summaries(targets, stem):
         prompt = load_prompt("image_summary", root_folder=stem, image_content=context)
 
         # import base64
+        # get the image fom given path
         with open(image_path, "rb") as f:
             image_base64 = base64.b64encode(f.read()).decode("utf-8")  # Convert image bytes to a base64 string.
         messages = [
@@ -314,6 +332,9 @@ def step_3_generate_img_summaries(targets, stem):
         summary = response.content.strip().replace("\n", "")
         summaries[image_file] = summary
         logger.info(f"Image {image_file} summary result: {summary}")
+        """
+        - Image cc5ee1ac24ebb2707d40dc7a234a8b243f55f5bf08fabc683859be6fdf096ffa.jpg summary result: 搬运设备时双手扶稳，避免边缘受伤与托盘脱落
+        """
     logger.info(f"Image summary results: {summaries}")
     return summaries
 
@@ -359,6 +380,7 @@ def step_4_upload_images_and_replace_md(summaries, targets, md_content, stem):
         try:
             minio_client.fput_object(
                 bucket_name=minio_config.bucket_name,
+                # given the saved folder in minio
                 object_name=f"{minio_config.minio_img_dir}/{stem}/{image_file}",
                 # Object name inside the MinIO bucket, for example xx.png or xx/xxx/xx.png.
                 file_path=image_path,
@@ -382,6 +404,14 @@ def step_4_upload_images_and_replace_md(summaries, targets, md_content, stem):
             image_infos[image_file] = (summary, url)
     logger.info(f"Image processing summary: {image_infos}")
 
+    """
+    for example:
+    
+    image_infos = {
+    "a.png": ("A chart showing sales", "http://minio/bucket/images/doc/a.png")
+    }
+    """
+
     if image_infos:
         """
         xxxx
@@ -391,9 +421,11 @@ def step_4_upload_images_and_replace_md(summaries, targets, md_content, stem):
         for image_file, (summary, url) in image_infos.items():
             # Use a regex to replace any Markdown image link that contains this image file name.
             # Example: ![](/xxx/xx/image_file) -> ![summary](MinIO URL).
-            rep = re.compile(r"!\[.*?\]\(.*?" + image_file + ".*?\)")
-            md_content = rep.sub(f"![{summary}]({url})", md_content)
-        logger.info(f"Finished replacing Markdown image references. New content: {md_content}")
+            # rep = re.compile(r"!\[.*?\]\(.*?" + image_file + ".*?\)")
+            rep = re.compile(r"!\[.*?\]\(.*?" + re.escape(image_file) + r".*?\)")
+            md_content = rep.sub(f"![{summary}]({url})", md_content)    # creates a new string and assigns it back to md_content.
+        # logger.info(f"Finished replacing Markdown image references. New content: {md_content}")
+        logger.info(f"Finished replacing Markdown image references.")
     return md_content
 
 

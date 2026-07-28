@@ -1,0 +1,22 @@
+import uuid
+from app_learning.core.logger import logger
+from app_learning.utils.path_util import PROJECT_ROOT
+
+def draw_mermaid_png(app):
+    print("kb_import_app agent graph: ")
+    print(app.get_graph().print_ascii())
+    print("=" * 50)
+
+    # 打印图的可视化结构，生成更加美观的Mermaid 代码，通过processon 编辑器查看
+    print(app.get_graph().draw_mermaid())
+
+
+
+    logger.info(f"Resolved project root: {PROJECT_ROOT}")
+
+    # 3. 生成 PNG并写入文件
+    png_bytes = app.get_graph().draw_mermaid_png()
+    output_path = f"{PROJECT_ROOT}/output/main_graph_" + str(uuid.uuid4())[:8] + ".png"
+    with open(output_path, "wb") as f:
+        f.write(png_bytes)
+    print(f"\n图片已生成：{output_path}")

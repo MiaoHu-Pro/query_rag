@@ -45,7 +45,7 @@ def step_1_get_content(state):
     """
     md_content = md_content.replace('\r\n', '\n').replace('\r', '\n')
     file_title = state.get("file_title","default_file")
-    return md_content,file_title
+    return md_content, file_title
 
 
 def step_2_split_by_title(md_content, file_title):
