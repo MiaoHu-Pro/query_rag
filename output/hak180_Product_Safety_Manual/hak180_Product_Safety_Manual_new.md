@@ -1,4 +1,4 @@
-![HAK 180 烫金机产品安全手册（简体中文）封面，感谢购买，请在使用前阅读预防措施。](http://10.22.12.250:9000/rag-query-knowledge-base-files/upload-images/hak180_Product_Safety_Manual/677a08ee041965bbbdb6b483d6c17d5aaa36a26b6dc96870a2019f0307b8616f.jpg)  
+![HAK180 烫金机产品安全手册（简体中文）封面](http://10.22.12.250:9000/rag-query-knowledge-base-files/upload-images/hak180_Product_Safety_Manual/677a08ee041965bbbdb6b483d6c17d5aaa36a26b6dc96870a2019f0307b8616f.jpg)  
 D01WD7001-00
 
 SCHN
@@ -71,10 +71,10 @@ http://www.95105369.com。
 
 •	使用本设备之后短时间内，本设备的一些内部零件仍然处于极热状态。打开前盖时，请勿触摸以灰色标记的区域。存在烧伤的风险。先等待设备冷却下来，再触摸设备的内部零件。
 
-![高温警示：勿触及灰色区域，待设备冷却后再触摸内部零件](http://10.22.12.250:9000/rag-query-knowledge-base-files/upload-images/hak180_Product_Safety_Manual/f3349cded08d6686a93d0a81b9a64ec1e50d9a82cbb88541b37027f085813a15.jpg)  
+![设备使用后内部仍很热，请勿触摸灰色区域，需冷却后再触摸以防烫伤。](http://10.22.12.250:9000/rag-query-knowledge-base-files/upload-images/hak180_Product_Safety_Manual/f3349cded08d6686a93d0a81b9a64ec1e50d9a82cbb88541b37027f085813a15.jpg)  
 儎⑟ഴḽ䆜઀ᛞ࠽व䀜᪮儎⑟Ⲻ䇴༽䜞ԬȾ
 
-![电源线使用须知：220–240V交流电，禁用直流/逆变器，湿手禁触插头](http://10.22.12.250:9000/rag-query-knowledge-base-files/upload-images/hak180_Product_Safety_Manual/501bb8d2d681e4502d87badb15a68939eadfa086d309c3599f1c36b0bc559177.jpg)
+![设备上盖已开启，强调使用交流电源供电并勿湿手触摸插头。](http://10.22.12.250:9000/rag-query-knowledge-base-files/upload-images/hak180_Product_Safety_Manual/501bb8d2d681e4502d87badb15a68939eadfa086d309c3599f1c36b0bc559177.jpg)
 
 ## 电源线
 
@@ -122,9 +122,9 @@ http://www.95105369.com。
 
 •	为了防止人员受伤，请谨慎操作，避免将手指放置在图中所示的区域中。
 
-![将设备放在平整稳定且通风良好的表面，避免震动与冲击，谨慎操作，勿将手指放入图中所示区域](http://10.22.12.250:9000/rag-query-knowledge-base-files/upload-images/hak180_Product_Safety_Manual/c61a7f4e923881679f747508ae309c39dc221685344b068009256b1b3a40cc00.jpg)
+![将设备放在平整、水平且通风良好的表面，谨慎操作，避免将手指放入图中所示的危险区域。](http://10.22.12.250:9000/rag-query-knowledge-base-files/upload-images/hak180_Product_Safety_Manual/c61a7f4e923881679f747508ae309c39dc221685344b068009256b1b3a40cc00.jpg)
 
-![请勿将手指放入设备内部区域；电源线应置于易于拔插的插座旁。](http://10.22.12.250:9000/rag-query-knowledge-base-files/upload-images/hak180_Product_Safety_Manual/5067b2891ca4f761e2874921e0eb433aa742afbf38ca8dc509afecbf0aa6a6b5.jpg)
+![禁止将手指放入图示区域；电源线请放在便于拔插处，长期不使用时请拔掉。](http://10.22.12.250:9000/rag-query-knowledge-base-files/upload-images/hak180_Product_Safety_Manual/5067b2891ca4f761e2874921e0eb433aa742afbf38ca8dc509afecbf0aa6a6b5.jpg)
 
 ## 电源线
 
@@ -138,10 +138,10 @@ http://www.95105369.com。
 
 •	提起本设备时，请使用双手抓稳本设备的两侧。如果抓住的是进纸托板和出纸盒，它们可能会掉下来。必须通过将双手放在本设备下面来搬运本设备。
 
-![搬运设备时双手扶稳，避免边缘受伤与托盘脱落](http://10.22.12.250:9000/rag-query-knowledge-base-files/upload-images/hak180_Product_Safety_Manual/cc5ee1ac24ebb2707d40dc7a234a8b243f55f5bf08fabc683859be6fdf096ffa.jpg)  
+![正确搬运与安放设备：双手托稳，避免边缘及托盘掉落](http://10.22.12.250:9000/rag-query-knowledge-base-files/upload-images/hak180_Product_Safety_Manual/cc5ee1ac24ebb2707d40dc7a234a8b243f55f5bf08fabc683859be6fdf096ffa.jpg)  
 确保本设备的任何部位均未伸出设备所在的桌面或支架。特别是当本设备位于桌面、支架等边缘时，请勿让出纸盒打开。确保本设备位于平整、水平且稳定的表面上，避免震动。不遵守这些预防措施可能导致设备跌落，从而导致用户的人身伤害以及设备严重损坏。
 
-![桌面与支架放置要点：设备应置于平整稳定表面，避免边缘跌落。](http://10.22.12.250:9000/rag-query-knowledge-base-files/upload-images/hak180_Product_Safety_Manual/8e839864036a7326885565163d99117ea943ecd29a656c85e7aa4052a9b9d28d.jpg)
+![设备应置于平整稳固的桌面或支架上，边缘处请勿打开纸盒，且仅调整说明所涉控件](http://10.22.12.250:9000/rag-query-knowledge-base-files/upload-images/hak180_Product_Safety_Manual/8e839864036a7326885565163d99117ea943ecd29a656c85e7aa4052a9b9d28d.jpg)
 
 “重要事项”表示可能导致财产损失或本设备功能丧失的潜在危险情况。
 

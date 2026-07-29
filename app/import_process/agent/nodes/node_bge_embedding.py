@@ -3,7 +3,7 @@ import os
 from typing import Any, List, Dict
 
 from app.import_process.agent.state import ImportGraphState
-from app.lm.embedding_utils import get_bge_m3_ef, generate_embeddings
+from app.lm.embedding_utils import generate_embeddings
 from app.utils.task_utils import add_running_task,add_done_task
 from app.core.logger import logger
 

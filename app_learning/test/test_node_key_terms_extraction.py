@@ -9,6 +9,8 @@ from app_learning.import_process.agent.nodes.node_document_split import (
     node_document_split,
 )
 from app_learning.import_process.agent.nodes.node_key_terms_extraction import (
+    SYSTEM_PROMPT,
+    _normalise_key_terms,
     node_key_terms_extraction,
 )
 
@@ -43,6 +45,31 @@ SAMPLE_LAW_MARKDOWN = """
 
 
 class TestNodeKeyTermsExtraction(unittest.TestCase):
+    def test_numeric_legal_references_are_removed_from_key_terms(self):
+        key_terms = _normalise_key_terms(
+            [
+                "Directive (EU) 2016/680",
+                "Directive 2000/31/EC",
+                "Articles 12 to 15",
+                "Directive 2011/24/EU of the European Parliament and of the Council",
+                "26 April 2016",
+                "30 days",
+                "Article twelve",
+                "data subject access rights",
+                "controller obligations",
+            ]
+        )
+
+        self.assertEqual(
+            key_terms,
+            [
+                "data subject access rights",
+                "controller obligations",
+            ],
+        )
+        self.assertIn("A key term must not contain digits", SYSTEM_PROMPT)
+        self.assertIn("Do not return legal citations", SYSTEM_PROMPT)
+
     def test_split_chunks_are_enriched_and_backed_up(self):
         fake_llm = Mock()
 
@@ -129,7 +156,11 @@ class TestNodeKeyTermsExtraction(unittest.TestCase):
                         "record_type": "child",
                         "content_type": "article",
                         "text": "A controller shall comply with its obligations.",
-                        "key_terms": ["controller obligations"],
+                        "key_terms": [
+                            "controller obligations",
+                            "Directive 2000/31/EC",
+                            "Articles 12 to 15",
+                        ],
                     }
                 ],
             }

@@ -222,6 +222,54 @@ class MetaConfig:
             if item.name not in vector_names
         ]
 
+    def validate_milvus_record(
+        self,
+        record: dict[str, Any],
+        *,
+        reject_unknown: bool = True,
+    ) -> dict[str, Any]:
+        """Validate and normalize one Milvus entity from configured fields."""
+        if not isinstance(record, dict):
+            raise MetaConfigError(
+                "Milvus record must be a dictionary."
+            )
+
+        field_map = self.milvus_field_map()
+        validated: dict[str, Any] = {}
+        unknown_fields = sorted(
+            name
+            for name in record
+            if name not in field_map
+        )
+
+        if unknown_fields and reject_unknown:
+            raise MetaConfigError(
+                "Unknown Milvus record fields: "
+                + ", ".join(unknown_fields)
+            )
+
+        for field_name, field_config in field_map.items():
+            value = record.get(field_name)
+
+            if value is None:
+                if field_config.default is not None:
+                    value = deepcopy(field_config.default)
+                elif field_config.required:
+                    raise MetaConfigError(
+                        "Missing required Milvus field: "
+                        f"{field_name!r}"
+                    )
+                else:
+                    continue
+
+            self._validate_milvus_field_value(
+                field_config,
+                value,
+            )
+            validated[field_name] = value
+
+        return validated
+
     def validate(self) -> None:
         """Validate the loaded metadata configuration."""
         self._validate_duplicate_names()
@@ -380,6 +428,95 @@ class MetaConfig:
                 f"Elasticsearch field {field_config.name!r} "
                 "must be a string."
             )
+
+    def _validate_milvus_field_value(
+        self,
+        field_config: MilvusFieldConfig,
+        value: Any,
+    ) -> None:
+        if (
+            field_config.allowed_values
+            and value not in field_config.allowed_values
+        ):
+            raise MetaConfigError(
+                f"Invalid value for Milvus field "
+                f"{field_config.name!r}: {value!r}. "
+                f"Allowed values: {field_config.allowed_values!r}"
+            )
+
+        if field_config.data_type == "VARCHAR":
+            if not isinstance(value, str):
+                raise MetaConfigError(
+                    f"Milvus field {field_config.name!r} "
+                    "must be a string."
+                )
+            if (
+                field_config.max_length is not None
+                and len(value) > field_config.max_length
+            ):
+                raise MetaConfigError(
+                    f"Milvus field {field_config.name!r} exceeds "
+                    f"max_length={field_config.max_length}."
+                )
+            return
+
+        if field_config.data_type == "ARRAY_VARCHAR":
+            if not isinstance(value, list) or any(
+                not isinstance(item, str)
+                for item in value
+            ):
+                raise MetaConfigError(
+                    f"Milvus field {field_config.name!r} "
+                    "must be a list of strings."
+                )
+            if (
+                field_config.max_capacity is not None
+                and len(value) > field_config.max_capacity
+            ):
+                raise MetaConfigError(
+                    f"Milvus field {field_config.name!r} exceeds "
+                    f"max_capacity={field_config.max_capacity}."
+                )
+            if (
+                field_config.max_length is not None
+                and any(
+                    len(item) > field_config.max_length
+                    for item in value
+                )
+            ):
+                raise MetaConfigError(
+                    f"Milvus field {field_config.name!r} contains "
+                    f"a value exceeding max_length="
+                    f"{field_config.max_length}."
+                )
+            return
+
+        if field_config.data_type == "FLOAT_VECTOR":
+            if not isinstance(value, list) or any(
+                not isinstance(item, (int, float))
+                or isinstance(item, bool)
+                for item in value
+            ):
+                raise MetaConfigError(
+                    f"Milvus field {field_config.name!r} "
+                    "must be a list of numbers."
+                )
+            if (
+                field_config.dimension is not None
+                and len(value) != field_config.dimension
+            ):
+                raise MetaConfigError(
+                    f"Milvus field {field_config.name!r} requires "
+                    f"dimension={field_config.dimension}, "
+                    f"got {len(value)}."
+                )
+            return
+
+        raise MetaConfigError(
+            f"Unsupported Milvus data type "
+            f"{field_config.data_type!r} for field "
+            f"{field_config.name!r}."
+        )
 
 
 config_file = (

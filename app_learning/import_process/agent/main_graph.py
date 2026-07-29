@@ -1,3 +1,4 @@
+import asyncio
 import uuid
 
 from dotenv import load_dotenv
@@ -59,10 +60,7 @@ workflow.add_conditional_edges("node_entry",
 workflow.add_edge("node_pdf_to_md","node_md_img")
 workflow.add_edge("node_md_img","node_document_split")
 workflow.add_edge("node_document_split","node_key_terms_extraction")
-workflow.add_edge(
-    "node_key_terms_extraction",
-    "node_import_es",
-)
+workflow.add_edge("node_key_terms_extraction", "node_import_es")
 workflow.add_edge("node_import_es","node_bge_embedding")
 workflow.add_edge("node_bge_embedding","node_import_milvus")
 workflow.add_edge("node_import_milvus",END)
@@ -81,7 +79,7 @@ if __name__ == "__main__":
     # 全流程测试：验证PDF导入→Milvus入库→KG导入完整链路
     logger.info("===== 开始执行知识图谱导入全流程测试 =====")
     # 1. 构造测试文件路径（复用你项目的doc目录，和pdf2md测试文件一致）
-    test_pdf_name = os.path.join("doc", "General_Data_Protection_Regulation_GDPR.pdf")
+    test_pdf_name = os.path.join("doc", "hak180_Product_Safety_Manual.pdf")
     test_pdf_path = os.path.join(PROJECT_ROOT, test_pdf_name)
     # 2. 构造输出目录（存放MD/图片等中间文件）
     test_output_dir = os.path.join(PROJECT_ROOT, "output")
@@ -94,7 +92,7 @@ if __name__ == "__main__":
     else:
         # 4. 构造测试状态（贴合实际业务入参，开启PDF解析开关）
         test_state = ImportGraphState({
-            "task_id": "test_kg_import_workflow_001",  # 测试任务ID
+            "task_id": "test_kg_import_workflow_test2",  # 测试任务ID
             "user_id": "test_user",  # 测试用户ID
             "local_file_path": test_pdf_path,  # 测试PDF文件路径
             "local_dir": test_output_dir,  # 中间文件输出目录
@@ -106,13 +104,11 @@ if __name__ == "__main__":
             logger.info(f"中间文件输出目录：{test_output_dir}")
             logger.info("开始执行全流程节点，依次执行：entry→pdf2md→md_img→split→item_name→embedding→milvus→kg")
 
-            # 5. 执行LangGraph全流程（流式执行，打印节点执行进度）
-            final_state = None
-            for step in kb_import_app.stream(test_state, stream_mode="values"):
-                # 打印当前执行完成的节点（流式输出更直观）
-                current_node = list(step.keys())[-1] if step else "未知节点"
-                logger.info(f"✅ 节点执行完成：{current_node}")
-                final_state = step  # 保存最终状态
+            # 5. The Elasticsearch node is asynchronous, so execute the graph
+            # through LangGraph's async API.
+            final_state = asyncio.run(
+                kb_import_app.ainvoke(test_state)
+            )
 
             # 6. 全流程执行完成，结果预览和核心指标打印
             if final_state:
@@ -122,16 +118,23 @@ if __name__ == "__main__":
                 chunks = final_state.get("chunks", [])
                 chunk_count = len(chunks)
                 md_content = final_state.get("md_content", "")[:150]  # MD内容前150字符
-                has_embedding = all("dense_vector" in c and "sparse_vector" in c for c in chunks) if chunks else False
+                embedding_records = final_state.get(
+                    "embeddings_content",
+                    [],
+                )
+                has_embedding = bool(embedding_records) and all(
+                    "dense_vector" in record
+                    for record in embedding_records
+                )
                 has_chunk_id = all("chunk_id" in c for c in chunks) if chunks else False
-                kg_id = final_state.get("kg_id", "未生成")  # KG导入生成的ID（按实际业务字段调整）
+                # kg_id = final_state.get("kg_id", "未生成")  # KG导入生成的ID（按实际业务字段调整）
 
                 # 打印核心指标
                 logger.info(f"📄 PDF转MD内容预览（前150字符）：{md_content}...")
                 logger.info(f"📝 文档切分总切片数：{chunk_count}")
                 logger.info(f"🔍 所有切片是否完成向量化：{'是' if has_embedding else '否'}")
                 logger.info(f"🗄️  所有切片是否完成Milvus入库（含chunk_id）：{'是' if has_chunk_id else '否'}")
-                logger.info(f"🧠 知识图谱导入ID：{kg_id}")
+                # logger.info(f"🧠 知识图谱导入ID：{kg_id}")
                 logger.info(f"📂 最终状态包含的核心键：{list(final_state.keys())}")
                 logger.info("-" * 80)
         except Exception as e:

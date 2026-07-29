@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datasets import info
+
 """
 LangGraph node for enriching law-document child chunks with legal key terms.
 
@@ -48,6 +50,17 @@ MAX_KEY_TERMS = 8
 # phrase, not a sentence or a copied paragraph.
 MAX_KEY_TERM_LENGTH = 100
 
+# Legal-location references describe where text appears rather than what the
+# text means. Even a reference written without digits, such as "Article twelve",
+# is therefore removed from retrieval terms.
+LEGAL_LOCATION_REFERENCE_RE = re.compile(
+    r"\b(?:"
+    r"articles?|recitals?|paragraphs?|points?|sections?|chapters?|"
+    r"annex(?:es)?"
+    r")\b",
+    re.IGNORECASE,
+)
+
 
 # The system prompt establishes the LLM's role, the exact response schema, and
 # quality rules. ``json_mode=True`` helps produce JSON, but explicit instructions
@@ -74,8 +87,17 @@ Rules:
    "regulation", "data", or "information" unless they are part of a specific
    legal phrase.
 5. Do not invent legal concepts that are absent from the supplied text.
-6. Do not include explanations, citations, numbering, or Markdown.
-7. If a chunk contains no useful legal key term, return an empty list.
+6. Do not return legal citations, instrument identifiers, provision references,
+   dates, years, deadlines, or numbered ranges. Forbidden examples include
+   "Directive (EU) 2016/680", "Directive 2000/31/EC", "Articles 12 to 15",
+   "Article 6", "Recital 42", "26 April 2016", and "30 days".
+7. A key term must not contain digits. Extract the underlying legal concept
+   instead, but only when that concept is explicitly supported by the text.
+   For example, prefer "data subject access rights" over "Articles 12 to 15".
+8. Do not use a cited law's formal title as a key term. For example, do not
+   return "Directive 2011/24/EU of the European Parliament and of the Council".
+9. Do not include explanations, citations, numbering, or Markdown.
+10. If a chunk contains no useful legal key term, return an empty list.
 """.strip()
 
 
@@ -111,9 +133,10 @@ def step_1_get_chunks_for_extraction(state: ImportGraphState) -> tuple[list[Chun
         if not isinstance(chunk, dict):
             raise TypeError("Every item in state['chunks'] must be a dictionary.")
 
-        # Parents and older chunk files may not yet contain ``key_terms``. Adding
-        # an empty list gives every record a consistent Elasticsearch schema.
-        chunk.setdefault("key_terms", [])
+        # Normalize terms on every run, including terms loaded from an older
+        # chunks_with_keywords.json backup. This removes citation-heavy values
+        # produced before the current filtering rules were added.
+        chunk["key_terms"] = _normalise_key_terms(chunk.get("key_terms", []))
 
         # A chunk is pending only when:
         # 1. it is a searchable child rather than a complete parent;
@@ -218,7 +241,13 @@ def _parse_json_object(content: Any) -> dict[str, Any]:
 
 
 def _normalise_key_terms(value: Any) -> list[str]:
-    """Validate, trim, deduplicate, and limit one chunk's extracted terms."""
+    """
+    Validate, filter, deduplicate, and limit one chunk's extracted terms.
+
+    Terms containing digits or legal-location words are removed because they
+    are usually citations, dates, deadlines, or provision references rather
+    than semantic concepts likely to appear in a user's policy question.
+    """
     # A malformed value such as a string or object is treated as no terms. This
     # prevents accidentally iterating over individual characters in a string.
     if not isinstance(value, list):
@@ -240,10 +269,21 @@ def _normalise_key_terms(value: Any) -> list[str]:
         term = re.sub(r"\s+", " ", item).strip(" \t\r\n,;.")
         normalised = term.casefold()
 
-        # Reject empty strings, sentence-like oversized output, and duplicates.
+        # Reject numeric content broadly. This covers years, dates, durations,
+        # instrument numbers, Article numbers, and ranges such as "12 to 15".
+        contains_digit = bool(re.search(r"\d", term))
+
+        # Reject Article/recital/paragraph-style references even if their number
+        # is written as a word instead of a digit.
+        contains_legal_location = bool(LEGAL_LOCATION_REFERENCE_RE.search(term))
+
+        # Reject empty strings, sentence-like oversized output, citations, and
+        # duplicates before they can enter Elasticsearch or Milvus metadata.
         if (
             not term
             or len(term) > MAX_KEY_TERM_LENGTH
+            or contains_digit
+            or contains_legal_location
             or normalised in seen
         ):
             continue
@@ -352,7 +392,8 @@ def step_3_update_chunks_with_key_terms(
         # therefore enriches the original state records without rebuilding them.
         for chunk in batch:
             key_terms = terms_by_chunk_id[chunk["chunk_id"]]
-            logger.info("extracting key terms for chunk", key_terms)
+            logger.info(f"\noriginal text: {chunk['text']}")
+            logger.info(f"extracting key terms for the batch chunk: {key_terms}")
             chunk["key_terms"] = key_terms
 
             # An explicit empty list is valid but does not count as enriched.
