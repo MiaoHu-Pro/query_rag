@@ -41,7 +41,7 @@ UPLOAD_CHUNK_SIZE = 1024 * 1024
 IMPORT_PAGE_PATH = (
     PROJECT_ROOT
     / "rag_quey_frontend"
-    / "static"
+    / "templates"
     / "import.html"
 )
 
@@ -89,7 +89,7 @@ async def health() -> dict[str, str]:
 
 @app.get("/import", response_class=FileResponse)
 async def get_import_page() -> FileResponse:
-    """Serve the upload page maintained in rag_quey_frontend/static."""
+    """Serve the upload page maintained in rag_quey_frontend/templates."""
     if not IMPORT_PAGE_PATH.is_file():
         raise HTTPException(
             status_code=404,
@@ -155,7 +155,7 @@ def _get_import_graph():
     import. Lazy loading keeps the HTTP service and health endpoint available
     even if one of those dependencies is temporarily offline.
     """
-    from app_learning.import_process.agent.main_graph import kb_import_app
+    from app_learning.import_process.agent.import_main_graph import kb_import_app
 
     return kb_import_app
 

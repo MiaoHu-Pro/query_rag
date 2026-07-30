@@ -82,7 +82,7 @@ class ImportGraphState(TypedDict):
     # --- related content ---
     md_content: str  # Markdown content
     chunks: list  # chunks, including metadata
-    item_name: str  # recognized named entities, enhance the retrieving performance
+    key_terms: str  # recognized named entities, enhance the retrieving performance
 
     # ------------------------------------------------------------------
     # Elasticsearch import
@@ -166,15 +166,17 @@ graph_default_state: ImportGraphState = {
     "embeddings_path": "",
     "md_content": "",
     "chunks": [],
-    "item_name": "",
+    "key_terms": "",
 
     "embeddings_content": [],
     "es_import_success": False,
     "es_index_name": "",
     "es_imported_count": 0,
+    "es_import_error":"",
 
     "embedding_success": False,
     "embedded_count": 0,
+    "embedding_error": "",
 
     "milvus_import_success": False,
     "milvus_collection_name": "",

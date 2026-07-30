@@ -39,7 +39,7 @@ async def health():
 @app.get("/chat.html")
 async def chat_html():
     # 查找chat.html页面的地址
-    chat_html_path  = PROJECT_ROOT / 'app' / 'query_process' / 'page' / 'chat.html'
+    chat_html_path  = PROJECT_ROOT / 'app' / 'query_process' / 'page' / 'legal-compliance.html'
     if not chat_html_path.exists():
         raise HTTPException(status_code=404, detail="chat.html文件不存在")
     return FileResponse(chat_html_path)

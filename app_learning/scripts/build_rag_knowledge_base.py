@@ -1,8 +1,9 @@
 """
-Build the legal RAG knowledge base from a directory of source documents.
+Build the legal RAG knowledge base from a source document or directory.
 
-This developer CLI discovers Markdown and PDF files, then sends each document
-through the same LangGraph workflow used by the upload API:
+This developer CLI accepts one Markdown/PDF file or discovers all supported
+files in a directory, then sends each document through the same LangGraph
+workflow used by the upload API:
 
     source file
         -> PDF-to-Markdown / Markdown image processing
@@ -19,6 +20,9 @@ can easily produce HTTP 429 "Model is overloaded" responses.
 Example:
 
     uv run python -m app_learning.scripts.build_rag_knowledge_base ./laws
+
+    uv run python -m app_learning.scripts.build_rag_knowledge_base \
+        ./laws/EU_AI_Act.md
 
 Use ``--dry-run`` first to inspect discovery and derived law IDs without
 loading the graph or contacting Elasticsearch, the LLM, TEI, or Milvus.
@@ -115,21 +119,36 @@ def discover_documents(
     recursive: bool = True,
 ) -> list[Path]:
     """
-    Return supported source files in deterministic path order.
+    Return one source file or supported directory files in deterministic order.
 
     Only lowercase ``.md`` and ``.pdf`` extensions are accepted because the
-    existing graph entry node routes using those exact suffixes. Unsupported
-    files are ignored, and an empty supported-file set is treated as an input
-    error rather than a successful no-op.
+    existing graph entry node routes using those exact suffixes. A directly
+    supplied unsupported file is rejected with a clear error. Unsupported
+    files inside a directory are ignored, and an empty supported-file set is
+    treated as an input error rather than a successful no-op.
+
+    The parameter keeps its historical ``source_dir`` name for compatibility,
+    although it may now point to either a directory or one source file.
     """
     source_dir = source_dir.expanduser().resolve()
     if not source_dir.exists():
         raise FileNotFoundError(
-            f"Source directory does not exist: {source_dir}"
+            f"Source path does not exist: {source_dir}"
         )
+
+    if source_dir.is_file():
+        if source_dir.suffix not in SUPPORTED_EXTENSIONS:
+            extensions = ", ".join(sorted(SUPPORTED_EXTENSIONS))
+            raise ValueError(
+                f"Unsupported source file: {source_dir}. "
+                f"Expected: {extensions}."
+            )
+        return [source_dir]
+
     if not source_dir.is_dir():
-        raise NotADirectoryError(
-            f"Source path is not a directory: {source_dir}"
+        raise ValueError(
+            f"Source path is neither a regular file nor a directory: "
+            f"{source_dir}"
         )
 
     candidates = source_dir.rglob("*") if recursive else source_dir.glob("*")
@@ -227,7 +246,7 @@ def _get_import_graph() -> ImportGraph:
     The graph imports external-service integrations, so keeping this import
     lazy allows discovery, ``--dry-run``, and unit tests to run offline.
     """
-    from app_learning.import_process.agent.main_graph import kb_import_app
+    from app_learning.import_process.agent.import_main_graph import kb_import_app
 
     return kb_import_app
 
@@ -403,14 +422,17 @@ def build_argument_parser() -> argparse.ArgumentParser:
     """Define the command-line interface in one testable function."""
     parser = argparse.ArgumentParser(
         description=(
-            "Import all legal Markdown/PDF documents in a folder into "
-            "Elasticsearch and Milvus."
+            "Import one legal Markdown/PDF document or all supported "
+            "documents in a folder into Elasticsearch and Milvus."
         )
     )
     parser.add_argument(
         "source_dir",
         type=Path,
-        help="Directory containing authoritative .md or .pdf law documents.",
+        help=(
+            "Authoritative .md/.pdf law document, or a directory containing "
+            "law documents."
+        ),
     )
     parser.add_argument(
         "--output-dir",
@@ -424,7 +446,10 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--non-recursive",
         action="store_true",
-        help="Inspect only direct children of source_dir.",
+        help=(
+            "For directory input, inspect only its direct children. "
+            "This option has no effect on a single file."
+        ),
     )
     parser.add_argument(
         "--dry-run",
@@ -525,6 +550,10 @@ if __name__ == "__main__":
 
   # Build the knowledge base
   uv run python -m app_learning.scripts.build_rag_knowledge_base ./laws
+
+  # Build the knowledge base from one law document
+  uv run python -m app_learning.scripts.build_rag_knowledge_base \
+    ./laws/EU_AI_Act.md
 
   # Custom artifact directory
   uv run python -m app_learning.scripts.build_rag_knowledge_base ./laws \

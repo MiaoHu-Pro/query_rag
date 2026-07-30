@@ -128,7 +128,7 @@ def step_1_get_chunks_for_extraction(state: ImportGraphState) -> tuple[list[Chun
     # contains every record and will be returned unchanged except for key terms.
     pending_children: list[ChunkRecord] = []
     for chunk in chunks:
-        # ChunkRecord is a TypedDict for static typing, but runtime input can
+        # ChunkRecord is a TypedDict for templates typing, but runtime input can
         # still be malformed, so validate each item before using dictionary APIs.
         if not isinstance(chunk, dict):
             raise TypeError("Every item in state['chunks'] must be a dictionary.")
@@ -392,8 +392,8 @@ def step_3_update_chunks_with_key_terms(
         # therefore enriches the original state records without rebuilding them.
         for chunk in batch:
             key_terms = terms_by_chunk_id[chunk["chunk_id"]]
-            logger.info(f"\noriginal text: {chunk['text']}")
-            logger.info(f"extracting key terms for the batch chunk: {key_terms}")
+            # logger.info(f"\noriginal text: {chunk['text']}")
+            # logger.info(f"extracting key terms for the batch chunk: {key_terms}")
             chunk["key_terms"] = key_terms
 
             # An explicit empty list is valid but does not count as enriched.

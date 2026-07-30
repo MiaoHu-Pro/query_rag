@@ -22,31 +22,36 @@ TASK_STATUS_PROCESSING = "processing"
 TASK_STATUS_COMPLETED = "completed"
 TASK_STATUS_FAILED = "failed"
 
-# 节点名 -> 中文名映射（用于前端展示）
-# 说明：这里的 key 应与 LangGraph 的 add_node("xxx", ...) 中的节点名一致。
+# Node name -> user-facing English progress message.
+# Each key must match a node registered by import_main_graph.py or
+# query_main_graph.py. The variable keeps its historical name for compatibility.
 _NODE_NAME_TO_CN: Dict[str, str] = {
-    "upload_file": "开始上传文件",
-    "node_entry": "检查文件",
-    "node_pdf_to_md": "PDF转Markdown",
-    "node_md_img": "Markdown图片处理",
-    "node_item_name_recognition": "主体名称识别",
-    "node_document_split": "文档切分",
-    "node_bge_embedding": "向量生成",
-    "node_import_kg": "导入知识图谱",
-    "node_import_milvus": "导入向量库",
-    "__end__": "处理完成",
-    "END": "处理完成",
-    # --- Query 流程节点（kb/query_process/main_graph.py）---
-    "node_item_name_confirm": "确认问题产品",
-    "node_answer_output": "生成答案",
-    "node_rerank": "重排序",
-    "node_rrf": "倒排融合",
-    "node_web_search_mcp": "网络搜索",
-    "node_search_embedding": "切片搜索",
-    "node_search_embedding_hyde": "切片搜索(假设性文档)",
-    "node_multi_search": "多路搜索",
-    "node_query_kg": "查询知识图谱",
-    "node_join": "多路搜索合并",
+    # File upload and legal-document import workflow.
+    "upload_file": "Uploading file",
+    "node_entry": "Validating source document",
+    "node_pdf_to_md": "Converting PDF to Markdown",
+    "node_md_img": "Processing Markdown images",
+    "node_document_split": "Splitting legal document",
+    "node_key_terms_extraction": "Extracting legal key terms",
+    "node_import_es": "Saving legal chunks to Elasticsearch",
+    "node_bge_embedding": "Generating chunk embeddings",
+    "node_import_milvus": "Saving chunk vectors to Milvus",
+
+    # Legal RAG query workflow.
+    "node_intent_confirm": "Understanding query intent",
+    "node_hybrid_query": "Selecting retrieval strategy",
+    "node_embedding_semantic_search": "Searching semantic vectors",
+    "node_es_keywords_search": "Searching legal keywords",
+    "node_search_join": "Combining retrieval branches",
+    "node_rrf": "Fusing search rankings",
+    "node_rerank": "Reranking retrieved evidence",
+    "node_retrieval_quality_check": "Evaluating retrieval quality",
+    "node_network_search": "Searching authoritative web sources",
+    "node_answer_output": "Generating final answer",
+
+    # LangGraph terminal markers.
+    "__end__": "Processing completed",
+    "END": "Processing completed",
 }
 
 
@@ -61,7 +66,7 @@ def _ensure_task(task_id: str) -> None:
 
 
 def _to_cn(node_name: str) -> str:
-    """将节点名转换为中文展示名；若无映射则返回原名。"""
+    """Return the English display label, or the original node name."""
     return _NODE_NAME_TO_CN.get(node_name, node_name)
 
 
@@ -172,7 +177,8 @@ def update_task_status(task_id: str, status_name: str, push_queue: bool = False)
 
 
 def task_push_queue(task_id: str):
-    push_to_session(task_id, "progress", {
+    push_to_session(task_id,
+                     "progress", {
         "status": get_task_status(task_id),
         "done_list": get_done_task_list(task_id),
         "running_list": get_running_task_list(task_id),

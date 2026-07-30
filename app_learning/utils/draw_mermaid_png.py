@@ -19,4 +19,4 @@ def draw_mermaid_png(app):
     output_path = f"{PROJECT_ROOT}/output/main_graph_" + str(uuid.uuid4())[:8] + ".png"
     with open(output_path, "wb") as f:
         f.write(png_bytes)
-    print(f"\n图片已生成：{output_path}")
+    print(f"\nGraph is generated：{output_path}")
