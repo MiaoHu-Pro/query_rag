@@ -13,7 +13,7 @@ from app_learning.utils.path_util import PROJECT_ROOT
 
 from app_learning.utils.task_utils import *
 from app_learning.utils.sse_utils import create_sse_queue, SSEEvent, sse_generator
-from app_learning.clients.mongo_utils import *
+from app_learning.clients.mongo_utils import get_recent_messages, clear_history
 from app_learning.query_process.agent.query_main_graph import query_app
 
 

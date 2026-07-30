@@ -125,6 +125,14 @@ class HistoryMongoTool:
             await client.admin.command("ping")
             database = client[self.db_name]
             collection = database[self.COLLECTION_NAME]
+
+            """
+            creates a compound MongoDB index containing two fields:
+            - await: MongoDB performs the operation asynchronously.
+            - session_id, ASCENDING: groups/indexes records by session ID in ascending order.
+            - ts, DESCENDING: within each session, indexes newest messages first.
+            - name=...: assigns a readable name to the index.
+            """
             await collection.create_index(
                 [
                     ("session_id", ASCENDING),
