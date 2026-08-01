@@ -12,6 +12,7 @@ from app_learning.import_process.agent.nodes.node_key_terms_extraction import (
     SYSTEM_PROMPT,
     _normalise_key_terms,
     node_key_terms_extraction,
+    step_3_update_chunks_with_key_terms,
 )
 
 
@@ -45,6 +46,18 @@ SAMPLE_LAW_MARKDOWN = """
 
 
 class TestNodeKeyTermsExtraction(unittest.TestCase):
+    @staticmethod
+    def _make_child(chunk_number):
+        return {
+            "chunk_id": f"test:article_1:chunk_{chunk_number}",
+            "parent_id": "test:article_1",
+            "law_id": "test",
+            "record_type": "child",
+            "content_type": "article",
+            "text": "A controller shall comply with its legal obligations.",
+            "key_terms": [],
+        }
+
     def test_numeric_legal_references_are_removed_from_key_terms(self):
         key_terms = _normalise_key_terms(
             [
@@ -182,6 +195,112 @@ class TestNodeKeyTermsExtraction(unittest.TestCase):
             result["chunks"][0]["key_terms"],
             ["controller obligations"],
         )
+
+    def test_missing_chunk_ids_are_retried_without_discarding_results(self):
+        chunks = [
+            self._make_child(chunk_number)
+            for chunk_number in range(1, 5)
+        ]
+        requested_ids = []
+        fake_llm = Mock()
+
+        def invoke(messages):
+            payload = json.loads(
+                messages[-1].content.split("\n\n", 1)[1]
+            )
+            chunk_ids = [
+                chunk["chunk_id"]
+                for chunk in payload["chunks"]
+            ]
+            requested_ids.append(chunk_ids)
+
+            # Simulate a truncated first response that omits the final two IDs.
+            returned_ids = chunk_ids[:2] if len(requested_ids) == 1 else chunk_ids
+            return SimpleNamespace(
+                content=json.dumps(
+                    {
+                        "chunks": [
+                            {
+                                "chunk_id": chunk_id,
+                                "key_terms": ["controller obligations"],
+                            }
+                            for chunk_id in returned_ids
+                        ]
+                    }
+                ),
+                response_metadata={"finish_reason": "length"},
+            )
+
+        fake_llm.invoke.side_effect = invoke
+
+        extracted_count, failed_batches = (
+            step_3_update_chunks_with_key_terms(chunks, fake_llm)
+        )
+
+        self.assertEqual(fake_llm.invoke.call_count, 2)
+        self.assertEqual(requested_ids[0], [
+            chunk["chunk_id"]
+            for chunk in chunks
+        ])
+        self.assertEqual(requested_ids[1], [
+            chunks[2]["chunk_id"],
+            chunks[3]["chunk_id"],
+        ])
+        self.assertEqual(extracted_count, 4)
+        self.assertEqual(failed_batches, [])
+        self.assertTrue(
+            all(
+                chunk["key_terms"] == ["controller obligations"]
+                for chunk in chunks
+            )
+        )
+
+    def test_valid_partial_results_survive_exhausted_retries(self):
+        chunks = [
+            self._make_child(chunk_number)
+            for chunk_number in range(1, 4)
+        ]
+        first_chunk_id = chunks[0]["chunk_id"]
+        fake_llm = Mock()
+
+        def invoke(messages):
+            payload = json.loads(
+                messages[-1].content.split("\n\n", 1)[1]
+            )
+            requested_ids = {
+                chunk["chunk_id"]
+                for chunk in payload["chunks"]
+            }
+            response_chunks = []
+            if first_chunk_id in requested_ids:
+                response_chunks.append(
+                    {
+                        "chunk_id": first_chunk_id,
+                        "key_terms": ["controller obligations"],
+                    }
+                )
+            return SimpleNamespace(
+                content=json.dumps({"chunks": response_chunks})
+            )
+
+        fake_llm.invoke.side_effect = invoke
+
+        extracted_count, failed_batches = (
+            step_3_update_chunks_with_key_terms(chunks, fake_llm)
+        )
+
+        # Full batch, one two-chunk retry, then two individual retries.
+        self.assertEqual(fake_llm.invoke.call_count, 4)
+        self.assertEqual(extracted_count, 1)
+        self.assertEqual(len(failed_batches), 1)
+        self.assertIn(chunks[1]["chunk_id"], failed_batches[0])
+        self.assertIn(chunks[2]["chunk_id"], failed_batches[0])
+        self.assertEqual(
+            chunks[0]["key_terms"],
+            ["controller obligations"],
+        )
+        self.assertEqual(chunks[1]["key_terms"], [])
+        self.assertEqual(chunks[2]["key_terms"], [])
 
 
 if __name__ == "__main__":

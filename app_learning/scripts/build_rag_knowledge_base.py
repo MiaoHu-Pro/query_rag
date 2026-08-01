@@ -362,6 +362,23 @@ def write_report(summary: BatchImportSummary, report_path: Path) -> None:
     temporary_path.replace(report_path)
 
 
+def get_report_path(summary: BatchImportSummary) -> Path:
+    """
+    Return a per-document report path or the shared batch report path.
+
+    A single-document run already creates a unique work-directory name such as
+    ``Open_Data_Directive-5fa9ead6``. Reusing that name as the report prefix
+    keeps reports from separate single-file runs from overwriting one another.
+    True multi-document runs retain the concise ``batch_import_report.json``
+    name because the report describes several work directories.
+    """
+    output_dir = Path(summary.output_dir)
+    if summary.discovered_count == 1 and len(summary.results) == 1:
+        work_directory_name = Path(summary.results[0].work_dir).name
+        return output_dir / f"{work_directory_name}_{REPORT_FILENAME}"
+    return output_dir / REPORT_FILENAME
+
+
 async def build_knowledge_base(
     documents: Sequence[DiscoveredDocument],
     output_dir: Path,
@@ -408,7 +425,7 @@ async def build_knowledge_base(
         stopped_early=len(results) < len(documents),
         results=results,
     )
-    write_report(summary, output_dir / REPORT_FILENAME)
+    write_report(summary, get_report_path(summary))
     return summary
 
 
@@ -521,7 +538,7 @@ async def async_main(arguments: argparse.Namespace) -> int:
     finally:
         await _close_shared_clients()
 
-    report_path = Path(summary.output_dir) / REPORT_FILENAME
+    report_path = get_report_path(summary)
     print(
         f"Import finished: succeeded={summary.succeeded_count}, "
         f"failed={summary.failed_count}, report={report_path}"

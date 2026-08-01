@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -176,13 +177,14 @@ class MilvusRepository:
             )
 
     async def ensure_collection(self) -> None:
-        """Create the collection once; tolerate a concurrent creator."""
+        """Create, validate, or safely extend the configured collection."""
         if await self.client.has_collection(
             collection_name=self.collection_name
         ):
             description = await self.client.describe_collection(
                 collection_name=self.collection_name
             )
+            description = await self._add_missing_hash_fields(description)
             self.validate_existing_schema(description)
             return
 
@@ -199,9 +201,64 @@ class MilvusRepository:
                 description = await self.client.describe_collection(
                     collection_name=self.collection_name
                 )
+                description = await self._add_missing_hash_fields(description)
                 self.validate_existing_schema(description)
                 return
             raise
+
+    async def _add_missing_hash_fields(
+        self,
+        description: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        """
+        Add optional hash fields to collections created by older releases.
+
+        Milvus allows nullable scalar fields to be added without recreating the
+        collection. Only the two known SHA-256 metadata fields are migrated;
+        every other schema difference remains a hard compatibility error.
+        """
+        actual_names = {
+            field.get("name", field.get("field_name"))
+            for field in description.get("fields", [])
+        }
+        hash_field_names = ("document_hash", "chunk_hash")
+        expected_names = set(meta_config.milvus_field_map())
+        missing_non_hash_fields = (
+            expected_names - actual_names - set(hash_field_names)
+        )
+        if missing_non_hash_fields:
+            # Do not mutate an unrelated legacy schema. The normal validator
+            # will raise a complete expected-versus-actual error.
+            return description
+
+        for field_name in hash_field_names:
+            if field_name in actual_names:
+                continue
+
+            field_config = meta_config.get_milvus_field(field_name)
+            if (
+                field_config.required
+                or field_config.primary_key
+                or field_config.data_type != "VARCHAR"
+            ):
+                raise MilvusSchemaMismatchError(
+                    f"Hash field {field_name!r} must be an optional VARCHAR."
+                )
+
+            await self.client.add_collection_field(
+                collection_name=self.collection_name,
+                field_name=field_name,
+                data_type=self._data_type(field_config),
+                desc=field_config.description,
+                nullable=True,
+                max_length=field_config.max_length,
+            )
+
+        if all(field_name in actual_names for field_name in hash_field_names):
+            return description
+        return await self.client.describe_collection(
+            collection_name=self.collection_name
+        )
 
     @staticmethod
     def _to_record_info(value: Any) -> BaseModel:
@@ -320,6 +377,62 @@ class MilvusRepository:
             )
             results.extend(records or [])
         return results
+
+    async def delete_stale_records(
+        self,
+        law_id: str,
+        current_chunk_ids: Sequence[str],
+    ) -> int:
+        """
+        Delete vectors for one law that are absent from its latest import.
+
+        Querying existing primary keys and deleting the set difference avoids a
+        very large ``not in`` filter and keeps cleanup independent of vector
+        index settings.
+        """
+        normalized_law_id = law_id.strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", normalized_law_id):
+            raise ValueError(
+                "law_id may contain only letters, numbers, '_' and '-'."
+            )
+
+        normalized_ids = {
+            chunk_id.strip()
+            for chunk_id in current_chunk_ids
+            if isinstance(chunk_id, str) and chunk_id.strip()
+        }
+        if not normalized_ids:
+            raise ValueError(
+                "current_chunk_ids must contain at least one ID."
+            )
+
+        records = await self.client.query(
+            collection_name=self.collection_name,
+            filter=f'law_id == "{normalized_law_id}"',
+            output_fields=["chunk_id"],
+        )
+        stale_ids = sorted({
+            str(record["chunk_id"])
+            for record in records or []
+            if record.get("chunk_id") not in normalized_ids
+        })
+        if not stale_ids:
+            return 0
+
+        response = await self.client.delete(
+            collection_name=self.collection_name,
+            ids=stale_ids,
+        )
+        response_body = getattr(response, "body", response)
+        if not isinstance(response_body, Mapping):
+            raise RuntimeError("Milvus returned an invalid delete response.")
+        deleted = response_body.get("delete_count")
+        if deleted != len(stale_ids):
+            raise RuntimeError(
+                f"Milvus confirmed deletion of {deleted!r} of "
+                f"{len(stale_ids)} stale records."
+            )
+        return deleted
 
     async def search(
         self,

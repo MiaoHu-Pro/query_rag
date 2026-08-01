@@ -1,4 +1,4 @@
-version: "1.0"
+version: "1.1"
 
 # Elasticsearch stores the authoritative parent/child text
 # and supports BM25 retrieval.
@@ -157,6 +157,23 @@ es_meta:
     searchable: false
     filterable: true
 
+  - name: document_hash
+    description: SHA-256 fingerprint of the normalized authoritative Markdown document
+    data_type: keyword
+    example: "d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592"
+    required: false
+    searchable: false
+    filterable: true
+    aggregatable: true
+
+  - name: chunk_hash
+    description: SHA-256 fingerprint of the chunk identity, structure, and authoritative text
+    data_type: keyword
+    example: "3f786850e387550fdab836ed7e6dc881de23001b3f786850e387550fdab836ed"
+    required: false
+    searchable: false
+    filterable: true
+
   - name: text
     description: Authoritative parent or child legal text
     data_type: text
@@ -265,6 +282,22 @@ milvus_meta:
       - repealed
       - draft
     max_length: 32
+    filterable: true
+
+  - name: document_hash
+    description: SHA-256 fingerprint shared by every child from the same document version
+    data_type: VARCHAR
+    example: "d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592"
+    required: false
+    max_length: 64
+    filterable: true
+
+  - name: chunk_hash
+    description: SHA-256 fingerprint of the child identity, structure, and authoritative text
+    data_type: VARCHAR
+    example: "4bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7c9ecb4bf5122ff"
+    required: false
+    max_length: 64
     filterable: true
 
   - name: dense_vector

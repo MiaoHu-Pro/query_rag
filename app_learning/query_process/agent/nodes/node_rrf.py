@@ -1,124 +1,215 @@
+"""
+Reciprocal-rank fusion for semantic and Elasticsearch retrieval results.
+
+Workflow
+========
+
+```text
+semantic_searched_chunks ----.
+                              +--> weighted RRF --> rrf_chunks
+keywords_searched_chunks ----'
+```
+
+RRF uses result positions rather than raw scores. This is important because a
+Milvus cosine score and an Elasticsearch BM25 score are not directly
+comparable. A chunk found by both systems receives contributions from both
+ranked lists and therefore moves upward in the fused ranking.
+
+Formula
+-------
+
+For each occurrence of a chunk in a ranked source:
+
+```text
+source contribution = source_weight / (rank_constant + rank)
+final RRF score      = sum of all source contributions
+```
+
+With ``rank_constant=60``, a first-place result contributes ``1 / 61`` and a
+second-place result contributes ``1 / 62`` when the source weight is ``1.0``.
+The constant reduces excessive differences between neighboring ranks. A chunk
+ranked second by both systems will usually outrank a chunk ranked first by only
+one system because it receives two contributions.
+"""
+
+from __future__ import annotations
+
 import sys
-from typing import List, Dict, Any
-from app.utils.task_utils import add_running_task, add_done_task
-from app.core.logger import logger
+from collections.abc import Sequence
+from typing import Any
+
+from app_learning.core.logger import logger
+from app_learning.query_process.agent.state import QueryGraphState
+from app_learning.utils.task_utils import add_done_task, add_running_task
 
 
-def step_3_reciprocal_rank_fusion(source_with_weight,top_k:int =5):
+# A commonly used RRF constant. A larger value makes neighboring positions
+# contribute more similarly; a smaller value rewards the first positions more.
+RRF_RANK_CONSTANT = 60
+
+# Only the highest fused candidates proceed to the more expensive cross-encoder
+# reranker. Retrieval nodes currently fetch up to twenty candidates per source.
+RRF_TOP_K = 10
+
+# Equal weights treat semantic and lexical rankings as equally important. These
+# values can later be tuned from evaluation data without changing the formula.
+SEMANTIC_WEIGHT = 1.0
+BM25_WEIGHT = 1.0
+
+
+def _get_chunk_id(chunk: dict[str, Any]) -> str:
     """
-    进行同源数据排名+权重处理
-    :param source_with_weight:  [(集合,权重),(集合,权重)]
-    :return: [{},{},{}]
+    Read the stable shared chunk ID from the normalized retrieval shape.
+
+    Search records currently expose the ID at the top level as ``id`` and
+    inside ``entity`` as ``chunk_id``. The additional top-level ``chunk_id``
+    fallback keeps this helper usable with repository-native records. RRF must
+    use this stable ID—not document text—because the same legal chunk returned
+    by Milvus and Elasticsearch must accumulate into one score.
     """
-    # 1. 准备两个容器 记录历史得分
-    score_dict = {}  # id | chunk_id -> key  ||  计算得分 -》 value
-    # 2. 记录我chunk片段
-    chunk_dict = {}  # 记录 chunk_id -> key || chunk {}  不重复
-    # source_with_weight = [
-    #         (embedding_chunks,1.0),
-    #         (hyde_embedding_chunks,1.0)
-    #     ]
-    # 3. 循环处理每个集合中的数据，进行积分计算
+    # Read entity defensively because malformed input may contain a non-dict
+    # value. Validation below produces a clear error instead of AttributeError.
+    entity = chunk.get("entity")
+    entity_chunk_id = entity.get("chunk_id") if isinstance(entity, dict) else None
+
+    # Prefer the normalized top-level ID, then support the two compatible
+    # storage shapes used elsewhere in the project.
+    chunk_id = chunk.get("id") or chunk.get("chunk_id") or entity_chunk_id
+    if not isinstance(chunk_id, str) or not chunk_id.strip():
+        raise ValueError("RRF input is missing a non-empty chunk_id.")
+    return chunk_id.strip()
+
+
+def step_3_reciprocal_rank_fusion(
+    source_with_weight: Sequence[tuple[Sequence[dict[str, Any]], float]],
+    top_k: int = RRF_TOP_K,
+    rank_constant: int = RRF_RANK_CONSTANT,
+) -> list[dict[str, Any]]:
+    """
+    Fuse independent ranked lists using weighted reciprocal rank.
+
+    ``source_with_weight`` contains pairs such as
+    ``(semantic_results, 1.0)`` and ``(bm25_results, 1.0)``. Each source list
+    must already be ordered from most relevant to least relevant. The function
+    does not inspect or normalize each source's raw ``score`` field.
+    """
+    # Step 1: Validate algorithm controls before processing any records. Zero
+    # top_k would make the fusion silently useless, while a negative constant
+    # could create zero or negative denominators for early ranks.
+    if top_k <= 0:
+        raise ValueError("top_k must be greater than zero.")
+    if rank_constant < 0:
+        raise ValueError("rank_constant must not be negative.")
+
+    # Step 2: Keep one accumulated score and one representative record for
+    # every shared chunk_id. The representative preserves text and metadata
+    # required by the downstream cross-encoder reranker.
+    scores: dict[str, float] = {}
+    chunks_by_id: dict[str, dict[str, Any]] = {}
+
+    # Step 3: Process each retrieval source independently. Source order does
+    # not affect scores, although it determines which equivalent record is
+    # retained in chunks_by_id via setdefault().
     for source, weight in source_with_weight:
-        # source = 【{id: 实体的主键,distance:得分 0.8,entity:{chunk_id,content,title..}} ,{} ,{}】
-        # weight = 1.0
-        # 嵌套遍历，遍历具体路的数据和chunk
-        for rank,chunk in enumerate(source,start=1):
-            # {id: 实体的主键,distance:得分 0.8,entity:{chunk_id,content,title..}}
-            # 计算当前chunk的得分
-            # 获取chunk_id
-            chunk_id = chunk.get("id") or chunk.get("entity").get("chunk_id")
-            # 计算得分 rrf权重版本的公式 = 1/k + rank * weight
-            score_dict[chunk_id] = score_dict.get(chunk_id,0.0) + (1.0/(60 + rank)) * weight
-            # chunk_dict[chunk_id] = chunk  # 1 -  覆盖 《- 1  保留一份
-            chunk_dict.setdefault(chunk_id,chunk) # 没有的时候才会添加 1  - 失败 《 - 1
-            # 效果上没有区别！ 每个chunk值保留一遍！
-    # 4. 分和chunk的融合+排序
-    merged = []
-    for chunk_id, score  in score_dict.items():
-        chunk = chunk_dict.get(chunk_id)
-        merged.append((chunk,score))
-        # [(chunk,score) , (chunk,score)]
-    merged.sort(key = lambda x:x[1],reverse=True)
-    # 5. 切指定的topk
-    merged = merged[:top_k]
-    # 6. 获取chunk的排名数据
-    rank_chunks = [chunk  for chunk,score in merged]
-    logger.info(f"完成了rrf排序处理完毕，结果为：{rank_chunks}")
-    return rank_chunks
+        if weight < 0:
+            raise ValueError("RRF source weights must not be negative.")
 
-def node_rrf(state):
-    """
-    节点功能：Reciprocal Rank Fusion
-    将多路召回的结果（向量、HyDE、Web、KG）进行加权融合排序。
-    """
-    print("---RRF---")
-    add_running_task(state["session_id"], sys._getframe().f_code.co_name, state.get("is_stream"))
+        # A malformed source could repeat the same chunk. Count it only once
+        # per source so duplicate rows cannot artificially inflate its score.
+        seen_in_source: set[str] = set()
+        for rank, chunk in enumerate(source, start=1):
+            chunk_id = _get_chunk_id(chunk)
+            if chunk_id in seen_in_source:
+                continue
+            seen_in_source.add(chunk_id)
 
-    # 1. 获取同源路的数据
-    # 长啥样？？？？
-    # milvus => [[],[]]  1. 单列查询  data = [向量1，向量2]   -> [[向量1],[向量2]]
-    #                    2. 混合查询 reps = [anns....]      -> [[]]
-    #                     [向量1]  =》 【{id: 实体的主键,distance:得分 0.8,entity:{chunk_id,content,title..}} ,{} ,{}】
-    embedding_chunks = state.get("embedding_chunks")
-    hyde_embedding_chunks = state.get("hyde_embedding_chunks")
-    # 2. 数据进行整合 （捏到一起）
-    # 权重后续方便动态调整！ 相同 1.0 1.0
-    source_with_weight = [
-        (embedding_chunks,1.0),
-        (hyde_embedding_chunks,1.0)
+            # Step 4: Add this source's rank contribution. If the other source
+            # returns the same chunk_id, its contribution is added here too.
+            scores[chunk_id] = scores.get(chunk_id, 0.0) + (
+                weight / (rank_constant + rank)
+            )
+
+            # Preserve the first complete normalized hit. Both search nodes
+            # provide authoritative ES text, so either representation is valid.
+            chunks_by_id.setdefault(chunk_id, chunk)
+
+    # Step 5: Sort IDs by the accumulated cross-source score and apply top_k.
+    # Python's stable sort preserves first-seen order when scores are equal.
+    ranked_ids = sorted(
+        scores,
+        key=lambda chunk_id: scores[chunk_id],
+        reverse=True,
+    )[:top_k]
+
+    # Step 6: Copy each retained record and expose rrf_score for diagnostics.
+    # Dictionary unpacking avoids mutating either original retrieval list.
+    return [
+        {
+            **chunks_by_id[chunk_id],
+            "rrf_score": scores[chunk_id],
+        }
+        for chunk_id in ranked_ids
     ]
-    # 3. rrf算法进行数据排序处理
-    rrf_response = step_3_reciprocal_rank_fusion(source_with_weight)
-    # 4. 将排序后的数据添加到state [rrf_chunks] 属性即可
-    state["rrf_chunks"] = rrf_response
-    add_done_task(state['session_id'], sys._getframe().f_code.co_name, state.get("is_stream"))
-    return state
 
-# ================================
-# 本地测试入口
-# ================================
-if __name__ == "__main__":
-    print("\n" + "=" * 50)
-    print(">>> 启动 node_rrf 本地测试")
-    print("=" * 50)
 
-    mock_state = {
-        "session_id": "test_rrf_session",
-        "is_stream": False,
-        "original_query": "HAK 180 烫金机怎么操作？",
-        "rewritten_query": "HAK 180 烫金机的具体操作步骤是什么？",
-        "item_names": ["HAK 180 烫金机"]
-    }
+def node_rrf(state: QueryGraphState) -> dict[str, list[dict[str, Any]]]:
+    """Fuse canonical semantic and BM25 result lists for reranking."""
+    # Step 1: Register node progress and read the session configuration.
+    function_name = sys._getframe().f_code.co_name
+    session_id = str(state.get("session_id") or "unknown")
+    is_stream = bool(state.get("is_stream", False))
+    add_running_task(session_id, function_name, is_stream)
 
     try:
-        from app.query_process.agent.nodes.node_search_embedding import node_search_embedding
-        from app.query_process.agent.nodes.node_search_embedding_hyde import node_search_embedding_hyde
+        # Step 2: Read canonical branch outputs directly. No embedding_chunks
+        # or hyde_embedding_chunks compatibility aliases are required.
+        semantic_chunks = state.get("semantic_searched_chunks", [])
+        keyword_chunks = state.get("keywords_searched_chunks", [])
+        if not isinstance(semantic_chunks, list):
+            raise TypeError("semantic_searched_chunks must be a list.")
+        if not isinstance(keyword_chunks, list):
+            raise TypeError("keywords_searched_chunks must be a list.")
 
-        emb_res = node_search_embedding(mock_state)
-        hyde_res = node_search_embedding_hyde(mock_state)
-        mock_state['embedding_chunks'] = emb_res.get("embedding_chunks") or []
-        mock_state['hyde_embedding_chunks'] = hyde_res.get("hyde_embedding_chunks") or []
+        # Step 3: Associate each ranked source with its configurable weight.
+        sources = [
+            (semantic_chunks, SEMANTIC_WEIGHT),
+            (keyword_chunks, BM25_WEIGHT),
+        ]
 
-        result = node_rrf(mock_state)
-        rrf_chunks = result.get("rrf_chunks", [])
+        # Step 4: Fuse ranks. Shared chunk IDs accumulate contributions from
+        # both retrieval systems without comparing their raw relevance scores.
+        fused_chunks = step_3_reciprocal_rank_fusion(
+            sources,
+            top_k=RRF_TOP_K,
+        )
 
-        emb_cnt = len(mock_state.get("embedding_chunks") or [])
-        hyde_cnt = len(mock_state.get("hyde_embedding_chunks") or [])
+        # Step 5: Log counts and fused IDs without dumping complete legal text.
+        logger.info(
+            f"RRF completed: session_id={session_id}, "
+            f"semantic={len(semantic_chunks)}, bm25={len(keyword_chunks)}, "
+            f"fused={len(fused_chunks)}, "
+            f"chunk_ids={[_get_chunk_id(chunk) for chunk in fused_chunks]}"
+        )
 
-        print("\n" + "=" * 50)
-        print(">>> 测试结果摘要:")
-        print(f"输入数量: Embedding={emb_cnt}, HyDE={hyde_cnt}")
-        print(f"输出数量: {len(rrf_chunks)}")
-        print("-" * 30)
+        # Step 6: Complete task tracking and return only this node's state key.
+        add_done_task(session_id, function_name, is_stream)
+        return {"rrf_chunks": fused_chunks}
+    except Exception:
+        logger.exception(f"RRF failed: session_id={session_id}")
+        raise
 
-        print("最终排名:")
-        for i, doc in enumerate(rrf_chunks, 1):
-            doc_id = doc.get("chunk_id") or doc.get("id")
-            content = (doc.get("content") or "")[:20]
-            print(f"Rank {i}: ID={doc_id}, Content={content}...")
 
-        print("=" * 50)
-
-    except Exception as e:
-        logger.exception(f"测试运行期间发生未捕获异常: {e}")
+if __name__ == "__main__":
+    example_state: QueryGraphState = {  # type: ignore[typeddict-item]
+        "session_id": "test_rrf_session",
+        "is_stream": False,
+        "semantic_searched_chunks": [
+            {"id": "chunk-a", "entity": {"chunk_id": "chunk-a"}},
+            {"id": "chunk-b", "entity": {"chunk_id": "chunk-b"}},
+        ],
+        "keywords_searched_chunks": [
+            {"id": "chunk-b", "entity": {"chunk_id": "chunk-b"}},
+            {"id": "chunk-c", "entity": {"chunk_id": "chunk-c"}},
+        ],
+    }
+    print(node_rrf(example_state))

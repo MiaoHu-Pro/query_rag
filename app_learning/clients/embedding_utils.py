@@ -17,7 +17,8 @@ from app_learning.core.logger import logger
 
 
 class TEIEmbeddings(Embeddings):
-    """LangChain embedding adapter for Hugging Face Text Embeddings Inference."""
+    """LangChain embedding adapter for Hugging Face Text Embeddings
+    Inference."""
 
     def __init__(
         self,

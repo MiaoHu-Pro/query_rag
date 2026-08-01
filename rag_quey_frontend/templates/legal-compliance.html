@@ -109,14 +109,6 @@
             <div v-if="message.error" class="message-error">
               {{ message.error }}
             </div>
-            <div v-if="message.content" class="markdown" v-html="message.html" />
-            <div v-else-if="message.pending" class="thinking">
-              <span />
-              <span />
-              <span />
-              Researching legal sources
-            </div>
-
             <details
               v-if="message.progress"
               class="retrieval-progress"
@@ -148,6 +140,14 @@
                 </li>
               </ul>
             </details>
+
+            <div v-if="message.content" class="markdown" v-html="message.html" />
+            <div v-else-if="message.pending" class="thinking">
+              <span />
+              <span />
+              <span />
+              Researching legal sources
+            </div>
 
             <div v-if="message.imageUrls?.length" class="answer-images">
               <a

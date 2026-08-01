@@ -42,6 +42,17 @@ from app_learning.utils.task_utils import add_done_task, add_running_task
 # enough for normal LLM context windows.
 KEYWORD_BATCH_SIZE = 8
 
+# If the first response omits chunk IDs or is malformed, retry only unresolved
+# chunks in smaller requests. Smaller prompts and responses reduce the chance
+# that the model reaches its output-token limit before returning every ID.
+KEYWORD_RETRY_BATCH_SIZE = 2
+
+# Extraction uses at most three rounds:
+# 1. the normal batch;
+# 2. unresolved chunks in pairs; and
+# 3. any still-unresolved chunks individually.
+MAX_KEYWORD_EXTRACTION_ATTEMPTS = 3
+
 # The prompt asks for 3-8 terms, and this local limit protects downstream fields
 # if the LLM ignores that instruction and returns too many values.
 MAX_KEY_TERMS = 8
@@ -297,8 +308,18 @@ def _normalise_key_terms(value: Any) -> list[str]:
     return terms
 
 
-def step_2_extract_batch_key_terms(llm_client: Any, batch: list[ChunkRecord]) -> dict[str, list[str]]:
-    """Call the LLM once and validate key terms returned for the supplied batch."""
+def step_2_extract_batch_key_terms(
+    llm_client: Any,
+    batch: list[ChunkRecord],
+) -> tuple[dict[str, list[str]], set[str]]:
+    """
+    Call the LLM once and return both valid and omitted chunk results.
+
+    Missing IDs are not raised as an exception because otherwise one incomplete
+    response would discard valid terms returned for the rest of the batch.
+    Malformed JSON or an invalid top-level schema still raises an exception so
+    the retry coordinator can resend those chunks in smaller requests.
+    """
     # Capture the exact allowed IDs before calling the model. This blocks unknown
     # or hallucinated IDs from being written into our records.
     expected_ids = {chunk["chunk_id"] for chunk in batch}
@@ -313,6 +334,21 @@ def step_2_extract_batch_key_terms(llm_client: Any, batch: list[ChunkRecord]) ->
     # ``invoke`` is synchronous. The returned object is normally an AIMessage
     # whose ``content`` field contains the JSON response.
     response = llm_client.invoke(messages)
+
+    # Provider metadata often exposes ``finish_reason="length"`` when output was
+    # truncated. Retain it in debug logs to distinguish truncation from ordinary
+    # instruction-following inconsistency without depending on one provider.
+    response_metadata = getattr(response, "response_metadata", None)
+    if response_metadata:
+        finish_reason = (
+            response_metadata.get("finish_reason")
+            or response_metadata.get("stop_reason")
+        )
+        logger.debug(
+            "Key-term LLM response metadata: "
+            f"finish_reason={finish_reason}, metadata={response_metadata}"
+        )
+
     parsed = _parse_json_object(response.content)
 
     # The top-level object must contain the list described by SYSTEM_PROMPT.
@@ -338,15 +374,105 @@ def step_2_extract_batch_key_terms(llm_client: Any, batch: list[ChunkRecord]) ->
         # Validate and clean terms before they can enter graph state or storage.
         extracted[chunk_id] = _normalise_key_terms(item.get("key_terms"))
 
-    # Require an explicit result for every input chunk, including an explicit
-    # empty key_terms list. Otherwise a partial response could look successful.
+    # An explicit empty key_terms list still counts as a valid result. Only IDs
+    # entirely absent from the response are retried.
     missing_ids = expected_ids - extracted.keys()
-    if missing_ids:
-        raise ValueError(
-            "LLM response omitted chunk IDs: "
-            + ", ".join(sorted(missing_ids))
+    return extracted, missing_ids
+
+
+def _split_retry_batches(
+    chunks: list[ChunkRecord],
+    batch_size: int,
+) -> list[list[ChunkRecord]]:
+    """Split unresolved chunks into ordered retry groups without overlap."""
+    return [
+        chunks[start:start + batch_size]
+        for start in range(0, len(chunks), batch_size)
+    ]
+
+
+def _extract_batch_with_retries(
+    llm_client: Any,
+    batch: list[ChunkRecord],
+    batch_number: int,
+) -> tuple[dict[str, list[str]], list[str]]:
+    """
+    Preserve partial results and retry only chunks that remain unresolved.
+
+    The first round sends the original batch. The second sends unresolved
+    chunks in pairs, and the final round sends them individually. This bounded
+    strategy improves completeness without creating an unbounded retry loop or
+    repeatedly spending tokens on chunks that already succeeded.
+    """
+    chunks_by_id = {
+        chunk["chunk_id"]: chunk
+        for chunk in batch
+    }
+    ordered_chunk_ids = [
+        chunk["chunk_id"]
+        for chunk in batch
+    ]
+    extracted: dict[str, list[str]] = {}
+    last_errors: list[str] = []
+
+    for attempt in range(1, MAX_KEYWORD_EXTRACTION_ATTEMPTS + 1):
+        unresolved_chunks = [
+            chunks_by_id[chunk_id]
+            for chunk_id in ordered_chunk_ids
+            if chunk_id not in extracted
+        ]
+        if not unresolved_chunks:
+            break
+
+        if attempt == 1:
+            retry_batches = [unresolved_chunks]
+        elif attempt == MAX_KEYWORD_EXTRACTION_ATTEMPTS:
+            retry_batches = _split_retry_batches(unresolved_chunks, 1)
+        else:
+            retry_batches = _split_retry_batches(
+                unresolved_chunks,
+                KEYWORD_RETRY_BATCH_SIZE,
+            )
+
+        for retry_batch in retry_batches:
+            retry_ids = [
+                chunk["chunk_id"]
+                for chunk in retry_batch
+            ]
+            try:
+                retry_results, missing_ids = step_2_extract_batch_key_terms(
+                    llm_client,
+                    retry_batch,
+                )
+                extracted.update(retry_results)
+
+                if missing_ids:
+                    logger.warning(
+                        f"Key-term extraction batch {batch_number}, "
+                        f"attempt {attempt} omitted chunk IDs: "
+                        + ", ".join(sorted(missing_ids))
+                    )
+            except Exception as exc:
+                error = (
+                    f"attempt {attempt} for "
+                    f"{', '.join(retry_ids)}: {type(exc).__name__}: {exc}"
+                )
+                last_errors.append(error)
+                logger.warning(
+                    f"Key-term extraction batch {batch_number} {error}"
+                )
+
+    failed_ids = [
+        chunk_id
+        for chunk_id in ordered_chunk_ids
+        if chunk_id not in extracted
+    ]
+    if failed_ids and last_errors:
+        logger.debug(
+            f"Key-term extraction batch {batch_number} retry errors: "
+            + " | ".join(last_errors)
         )
-    return extracted
+    return extracted, failed_ids
 
 
 def step_3_update_chunks_with_key_terms(
@@ -356,9 +482,11 @@ def step_3_update_chunks_with_key_terms(
     """
     Enrich child chunks batch by batch.
 
-    A failed batch is logged and left with empty key terms so that optional
-    retrieval enrichment does not discard the authoritative legal text or stop
-    the complete import pipeline.
+    Valid partial results are preserved immediately. Omitted or failed chunks
+    are retried in smaller requests, and only chunks unresolved after all
+    bounded attempts retain empty terms. Because key terms are optional
+    retrieval enrichment, final failures do not discard authoritative legal
+    text or stop the complete import pipeline.
     """
     # Number of child records that received at least one usable term. This is a
     # chunk count, not the total number of individual terms.
@@ -374,24 +502,20 @@ def step_3_update_chunks_with_key_terms(
 
         # Convert the zero-based list offset into a one-based number for logs.
         batch_number = start // KEYWORD_BATCH_SIZE + 1
-        try:
-            terms_by_chunk_id = step_2_extract_batch_key_terms(llm_client, batch)
-        except Exception as exc:
-            # Keyword extraction is an optional retrieval enhancement. If one
-            # request or response fails, retain those chunks with empty terms and
-            # continue processing later batches rather than losing legal text.
-            chunk_ids = ", ".join(chunk["chunk_id"] for chunk in batch)
-            failed_batches.append(f"batch {batch_number}: {exc}")
-            logger.error(
-                f"Key-term extraction failed for batch {batch_number} "
-                f"({chunk_ids}): {exc}"
-            )
-            continue
+        terms_by_chunk_id, failed_ids = _extract_batch_with_retries(
+            llm_client,
+            batch,
+            batch_number,
+        )
 
         # Chunk dictionaries are shared with ``state["chunks"]``. Assigning here
         # therefore enriches the original state records without rebuilding them.
         for chunk in batch:
-            key_terms = terms_by_chunk_id[chunk["chunk_id"]]
+            chunk_id = chunk["chunk_id"]
+            if chunk_id not in terms_by_chunk_id:
+                continue
+
+            key_terms = terms_by_chunk_id[chunk_id]
             # logger.info(f"\noriginal text: {chunk['text']}")
             # logger.info(f"extracting key terms for the batch chunk: {key_terms}")
             chunk["key_terms"] = key_terms
@@ -400,9 +524,22 @@ def step_3_update_chunks_with_key_terms(
             if key_terms:
                 extracted_count += 1
 
+        if failed_ids:
+            error = (
+                "LLM response still omitted chunk IDs after retries: "
+                + ", ".join(failed_ids)
+            )
+            failed_batches.append(f"batch {batch_number}: {error}")
+            logger.error(
+                f"Key-term extraction partially failed for batch "
+                f"{batch_number}: {error}"
+            )
+
         logger.info(
             f"Key-term extraction batch {batch_number} completed: "
-            f"chunks={len(batch)}"
+            f"chunks={len(batch)}, "
+            f"resolved={len(terms_by_chunk_id)}, "
+            f"failed={len(failed_ids)}"
         )
 
     # Return statistics separately from chunks because chunks were mutated in

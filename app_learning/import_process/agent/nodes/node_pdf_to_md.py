@@ -304,7 +304,7 @@ if __name__ == "__main__":
     from app_learning.utils.path_util import PROJECT_ROOT
     logger.info(f"Resolved project root: {PROJECT_ROOT}")
 
-    test_pdf_name = os.path.join("doc", "hak180_Product_Safety_Manual.pdf")
+    test_pdf_name = os.path.join("doc", "Copyright_in_the_Digital_Single_Market_Directive.pdf")
     test_pdf_path = os.path.join(PROJECT_ROOT, test_pdf_name)
 
     print("test_pdf_path:", test_pdf_path)

@@ -2,7 +2,7 @@ import uuid
 from app_learning.core.logger import logger
 from app_learning.utils.path_util import PROJECT_ROOT
 
-def draw_mermaid_png(app):
+def draw_mermaid_png(app, save_file_name="main_graph"):
     print("kb_import_app agent graph: ")
     print(app.get_graph().print_ascii())
     print("=" * 50)
@@ -16,7 +16,7 @@ def draw_mermaid_png(app):
 
     # 3. 生成 PNG并写入文件
     png_bytes = app.get_graph().draw_mermaid_png()
-    output_path = f"{PROJECT_ROOT}/output/main_graph_" + str(uuid.uuid4())[:8] + ".png"
+    output_path = f"{PROJECT_ROOT}/output/{save_file_name}_" + str(uuid.uuid4())[:8] + ".png"
     with open(output_path, "wb") as f:
         f.write(png_bytes)
     print(f"\nGraph is generated：{output_path}")

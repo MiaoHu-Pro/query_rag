@@ -94,6 +94,8 @@ barrier before RRF.
 
 from __future__ import annotations
 
+import asyncio
+import json
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Literal
 
@@ -116,7 +118,10 @@ from app_learning.query_process.agent.nodes.node_rerank import node_rerank
 from app_learning.query_process.agent.nodes.node_rrf import node_rrf
 from app_learning.query_process.agent.nodes.node_search_join import node_search_join
 
-from app_learning.query_process.agent.state import QueryGraphState
+from app_learning.query_process.agent.state import (
+    QueryGraphState,
+    create_query_default_state,
+)
 
 
 load_dotenv()
@@ -308,10 +313,68 @@ def build_query_workflow(
 query_app = build_query_workflow().compile()
 
 
-if __name__ == "__main__":
-    # Graph rendering may call mermaid.ink, so it belongs in the manual entry
-    # point rather than running whenever an API server or test imports the
-    # compiled graph.
-    from app_learning.utils.draw_mermaid_png import draw_mermaid_png
+async def _manual_test() -> None:
+    """
+    Run one legal question through the complete compiled query graph.
 
-    draw_mermaid_png(app=query_app)
+    This integration test calls the configured MongoDB, LLM, TEI embedding,
+    Milvus, Elasticsearch, reranker, and answer-generation services. When the
+    local retrieval quality is insufficient, it may also call the configured
+    MCP web-search service. Unlike a node-by-node test, invoking ``query_app``
+    verifies the real conditional routing, hybrid fan-out, join, RRF, rerank,
+    quality gate, optional network fallback, and final answer node together.
+    """
+    # Step 1: Build a complete initial state for a substantive legal question.
+    # Explicit hybrid search guarantees that both local retrieval branches are
+    # selected unless the intent node determines that no retrieval is needed.
+    mock_state: QueryGraphState = create_query_default_state(
+        session_id="test_session_001",
+        original_query=(
+            "May a news article be quoted in part when the publisher and "
+            "author are acknowledged?"
+        ),
+        search_type="hybrid_search",
+        is_stream=False,
+    )
+
+    # Step 2: Invoke the compiled graph rather than calling nodes manually.
+    # LangGraph now owns branch selection, parallel execution, synchronization,
+    # fallback-loop prevention, and termination at END.
+    final_state = await query_app.ainvoke(mock_state)
+
+    # Step 3: Confirm that the graph reached its required final output. An empty
+    # answer normally indicates a routing or answer-generation failure.
+    if not final_state.get("answer", "").strip():
+        raise RuntimeError(
+            "The complete query graph finished without generating an answer."
+        )
+
+    # Step 4: Print compact stage counts before the complete JSON state. These
+    # values make it easy to verify which retrieval and fallback paths ran.
+    print("\n" + "=" * 100)
+    print("FULL QUERY GRAPH INTEGRATION TEST COMPLETED")
+    print(f"Search strategy: {final_state['search_type']}")
+    print(f"Semantic hits: {len(final_state['semantic_searched_chunks'])}")
+    print(f"BM25 hits: {len(final_state['keywords_searched_chunks'])}")
+    print(f"RRF candidates: {len(final_state['rrf_chunks'])}")
+
+    print(f"Reranked documents: {len(final_state['reranked_docs'])}")
+
+    print(f"Network fallback used: {final_state['network_fallback_used']}")
+
+    print(f"Retrieval sufficient: {final_state['retrieval_is_sufficient']}")
+
+    if final_state.get("retrieval_failure_reason"):
+        print(
+            "Retrieval failure reason: "
+            f"{final_state['retrieval_failure_reason']}"
+        )
+    print("=" * 100)
+
+    # Step 5: Print the complete final state for manual inspection of rewritten
+    # query, key terms, retrieved evidence, reranker scores, and final answer.
+    print(json.dumps(final_state, indent=2, ensure_ascii=False, default=str))
+
+
+if __name__ == "__main__":
+    asyncio.run(_manual_test())

@@ -48,14 +48,25 @@ class ESRepository:
         self.index_name = resolved_index_name
 
     async def ensure_index(self) -> None:
-        """Create the configured index and YAML-derived mapping if absent."""
-        if await self.client.indices.exists(index=self.index_name):
-            return
-
+        """Create the index or add newly configured fields to its mapping."""
         mappings = {
             "dynamic": False,
             **meta_config.build_es_mapping(),
         }
+
+        if await self.client.indices.exists(index=self.index_name):
+            # Elasticsearch supports additive mapping updates. Sending the
+            # two optional hash properties makes them available without
+            # touching established legal-text mappings.
+            hash_properties = {
+                field_name: mappings["properties"][field_name]
+                for field_name in ("document_hash", "chunk_hash")
+            }
+            await self.client.indices.put_mapping(
+                index=self.index_name,
+                properties=hash_properties,
+            )
+            return
 
         try:
             await self.client.indices.create(
@@ -159,6 +170,62 @@ class ESRepository:
 
         return success_count
 
+    async def delete_stale_records(
+        self,
+        law_id: str,
+        current_chunk_ids: Sequence[str],
+        *,
+        refresh: bool = True,
+    ) -> int:
+        """
+        Delete records for one law that are absent from its latest import.
+
+        Upsert replaces matching IDs but cannot remove provisions that
+        disappeared after an amendment or splitter change. This cleanup runs
+        only after the current records were successfully indexed.
+        """
+        normalized_law_id = law_id.strip()
+        if not normalized_law_id:
+            raise ValueError("law_id must not be empty.")
+
+        normalized_ids = list(dict.fromkeys(
+            chunk_id.strip()
+            for chunk_id in current_chunk_ids
+            if isinstance(chunk_id, str) and chunk_id.strip()
+        ))
+        if not normalized_ids:
+            raise ValueError(
+                "current_chunk_ids must contain at least one ID."
+            )
+
+        response = await self.client.delete_by_query(
+            index=self.index_name,
+            query={
+                "bool": {
+                    "filter": [
+                        {"term": {"law_id": normalized_law_id}},
+                    ],
+                    "must_not": [
+                        {"ids": {"values": normalized_ids}},
+                    ],
+                }
+            },
+            conflicts="proceed",
+            refresh=refresh,
+        )
+        response_body = getattr(response, "body", response)
+        if not isinstance(response_body, Mapping):
+            raise RuntimeError(
+                "Elasticsearch returned an invalid delete-by-query response."
+            )
+        deleted = response_body.get("deleted")
+        if not isinstance(deleted, int):
+            raise RuntimeError(
+                "Elasticsearch delete-by-query response omitted "
+                "the deleted count."
+            )
+        return deleted
+
     async def search(
         self,
         keyword: str,
@@ -195,3 +262,32 @@ class ESRepository:
             )
             for hit in response_body.get("hits", {}).get("hits", [])
         ]
+
+    async def get_by_chunk_ids(
+        self,
+        chunk_ids: Sequence[str],
+    ) -> dict[str, BaseModel]:
+        """Fetch authoritative Elasticsearch records keyed by chunk ID."""
+        normalized_ids = list(dict.fromkeys(
+            chunk_id.strip()
+            for chunk_id in chunk_ids
+            if isinstance(chunk_id, str) and chunk_id.strip()
+        ))
+        if not normalized_ids:
+            return {}
+
+        response = await self.client.mget(
+            index=self.index_name,
+            ids=normalized_ids,
+        )
+        response_body = getattr(response, "body", response)
+        if not isinstance(response_body, Mapping):
+            raise RuntimeError("Elasticsearch returned an invalid mget response.")
+
+        records: dict[str, BaseModel] = {}
+        for document in response_body.get("docs", []):
+            if not document.get("found", False):
+                continue
+            record = ESRecordInfo.model_validate(document.get("_source", {}))
+            records[str(record.chunk_id)] = record
+        return records

@@ -30,6 +30,10 @@ class ChunkRecord(TypedDict, total=False):
     status: str
     source_file: str
 
+    # SHA-256 fingerprints used for import idempotency and change auditing.
+    document_hash: str
+    chunk_hash: str
+
     text: Required[str]
 
     # Added only for child chunks after embedding.
@@ -51,6 +55,9 @@ class MilvusRecord(TypedDict, total=False):
     key_terms: list[str]
     language: str
     status: str
+
+    document_hash: str
+    chunk_hash: str
 
     dense_vector: Required[list[float]]
 
@@ -83,12 +90,14 @@ class ImportGraphState(TypedDict):
     md_content: str  # Markdown content
     chunks: list  # chunks, including metadata
     key_terms: str  # recognized named entities, enhance the retrieving performance
+    document_hash: str
 
     # ------------------------------------------------------------------
     # Elasticsearch import
     # ------------------------------------------------------------------
     es_import_success: bool
     es_imported_count: int
+    es_deleted_stale_count: int
     es_index_name: str
     es_import_error: str
 
@@ -107,6 +116,7 @@ class ImportGraphState(TypedDict):
     # ------------------------------------------------------------------
     milvus_import_success: bool
     milvus_imported_count: int
+    milvus_deleted_stale_count: int
     milvus_collection_name: str
     milvus_import_error: str
 
@@ -167,11 +177,13 @@ graph_default_state: ImportGraphState = {
     "md_content": "",
     "chunks": [],
     "key_terms": "",
+    "document_hash": "",
 
     "embeddings_content": [],
     "es_import_success": False,
     "es_index_name": "",
     "es_imported_count": 0,
+    "es_deleted_stale_count": 0,
     "es_import_error":"",
 
     "embedding_success": False,
@@ -181,6 +193,7 @@ graph_default_state: ImportGraphState = {
     "milvus_import_success": False,
     "milvus_collection_name": "",
     "milvus_imported_count": 0,
+    "milvus_deleted_stale_count": 0,
     "milvus_import_error": "",
 
     # General workflow status
@@ -224,4 +237,3 @@ if __name__ == "__main__":
     # 创建默认状态
     state = create_default_state(local_file_path="EU_ACT.pdf")
     logger.info(state)
-

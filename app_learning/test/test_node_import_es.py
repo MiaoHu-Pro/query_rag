@@ -20,6 +20,8 @@ def _chunk(chunk_id: str = "chunk-1") -> dict:
         "parent_id": "parent-1",
         "law_id": "gdpr",
         "law_title": "General Data Protection Regulation",
+        "document_hash": "a" * 64,
+        "chunk_hash": "b" * 64,
         "text": "Processing shall be lawful only if one condition applies.",
         "extra_field": "ignored",
     }
@@ -30,6 +32,7 @@ class FakeIndices:
         self.index_exists = exists
         self.created = []
         self.refreshed = []
+        self.mapping_updates = []
 
     async def exists(self, *, index):
         return self.index_exists
@@ -46,12 +49,22 @@ class FakeIndices:
     async def refresh(self, *, index):
         self.refreshed.append(index)
 
+    async def put_mapping(self, *, index, properties):
+        self.mapping_updates.append(
+            {
+                "index": index,
+                "properties": properties,
+            }
+        )
+
 
 class FakeAsyncElasticsearch:
-    def __init__(self, *, failing_ids=None):
+    def __init__(self, *, failing_ids=None, deleted_count=0):
         self.indices = FakeIndices()
         self.failing_ids = set(failing_ids or [])
+        self.deleted_count = deleted_count
         self.bulk_requests = []
+        self.delete_by_query_requests = []
         self.search_requests = []
 
     async def bulk(self, *, operations, refresh):
@@ -90,6 +103,10 @@ class FakeAsyncElasticsearch:
             "items": items,
         }
 
+    async def delete_by_query(self, **request):
+        self.delete_by_query_requests.append(request)
+        return {"deleted": self.deleted_count}
+
     async def search(self, **request):
         self.search_requests.append(request)
         return {
@@ -118,6 +135,8 @@ class TestGeneratedRecordEntities(unittest.TestCase):
         self.assertEqual(record.record_type, "child")
         self.assertEqual(record.content_type, "article")
         self.assertEqual(record.status, "in_force")
+        self.assertEqual(record.document_hash, "a" * 64)
+        self.assertEqual(record.chunk_hash, "b" * 64)
         self.assertNotIn("extra_field", record.to_document())
 
     def test_milvus_record_fields_are_generated_from_yaml(self):
@@ -145,6 +164,12 @@ class TestGeneratedRecordEntities(unittest.TestCase):
             vector_dimension,
         )
         self.assertNotIn("extra_field", record.to_entity())
+
+    def test_hash_fields_are_generated_for_both_storage_models(self):
+        self.assertIn("document_hash", ESRecordInfo.model_fields)
+        self.assertIn("chunk_hash", ESRecordInfo.model_fields)
+        self.assertIn("document_hash", MilvusRecordInfo.model_fields)
+        self.assertIn("chunk_hash", MilvusRecordInfo.model_fields)
 
 
 class TestESRepository(unittest.IsolatedAsyncioTestCase):
@@ -174,7 +199,24 @@ class TestESRepository(unittest.IsolatedAsyncioTestCase):
 
         document = client.bulk_requests[0]["operations"][1]
         self.assertEqual(document["chunk_id"], "chunk-1")
+        self.assertEqual(document["document_hash"], "a" * 64)
+        self.assertEqual(document["chunk_hash"], "b" * 64)
         self.assertNotIn("extra_field", document)
+
+    async def test_existing_index_receives_additive_hash_mapping(self):
+        client = FakeAsyncElasticsearch()
+        client.indices.index_exists = True
+        repository = ESRepository(
+            client=client,
+            index_name="legal_chunks",
+        )
+
+        await repository.ensure_index()
+
+        self.assertEqual(len(client.indices.mapping_updates), 1)
+        properties = client.indices.mapping_updates[0]["properties"]
+        self.assertEqual(properties["document_hash"]["type"], "keyword")
+        self.assertEqual(properties["chunk_hash"]["type"], "keyword")
 
     async def test_bulk_upsert_reports_partial_failures(self):
         client = FakeAsyncElasticsearch(
@@ -217,6 +259,29 @@ class TestESRepository(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(request["min_score"], 0.5)
 
+    async def test_delete_stale_records_keeps_current_chunk_ids(self):
+        client = FakeAsyncElasticsearch(deleted_count=2)
+        repository = ESRepository(
+            client=client,
+            index_name="legal_chunks",
+        )
+
+        deleted = await repository.delete_stale_records(
+            "gdpr",
+            ["gdpr:article_1", "gdpr:article_1:paragraph_1"],
+        )
+
+        self.assertEqual(deleted, 2)
+        request = client.delete_by_query_requests[0]
+        self.assertEqual(
+            request["query"]["bool"]["filter"],
+            [{"term": {"law_id": "gdpr"}}],
+        )
+        self.assertEqual(
+            request["query"]["bool"]["must_not"][0]["ids"]["values"],
+            ["gdpr:article_1", "gdpr:article_1:paragraph_1"],
+        )
+
 
 class TestNodeImportES(unittest.IsolatedAsyncioTestCase):
     async def test_node_import_es_writes_chunks_through_repository(self):
@@ -246,8 +311,10 @@ class TestNodeImportES(unittest.IsolatedAsyncioTestCase):
         client_manager.init.assert_called_once_with()
         self.assertEqual(result["es_import_success"], True)
         self.assertEqual(result["es_imported_count"], 1)
+        self.assertEqual(result["es_deleted_stale_count"], 0)
         self.assertEqual(result["es_index_name"], "legal_chunks")
         self.assertEqual(len(client.bulk_requests), 1)
+        self.assertEqual(len(client.delete_by_query_requests), 1)
 
 
 if __name__ == "__main__":

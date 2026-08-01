@@ -1,273 +1,364 @@
+"""
+Cross-encoder reranking for local and network legal evidence.
+
+Workflow
+========
+
+```text
+rrf_chunks (hybrid or single-search local evidence) --.
+                                                       +--> canonical documents
+network_searched_docs (optional fallback evidence) ---'          |
+                                                                  v
+                                                    (query, document) pairs
+                                                                  |
+                                                                  v
+                                               BGE cross-encoder scores
+                                                                  |
+                                                                  v
+                                                sort + bounded gap cutoff
+                                                                  |
+                                                                  v
+                                                     state["reranked_docs"]
+```
+
+The reranker runs after RRF for hybrid retrieval. For semantic-only or
+BM25-only retrieval, ``node_search_join`` places that branch directly in
+``rrf_chunks``, so this node has one stable local-input field in every route.
+
+``FlagReranker.compute_score`` is synchronous and CPU/GPU intensive. The node
+runs it in a worker thread so FastAPI's event loop can continue serving Mongo,
+Elasticsearch, Milvus, and SSE operations. A lock prevents concurrent requests
+from loading or executing the same local model simultaneously.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import math
 import sys
-from app.utils.task_utils import *
+from collections.abc import Sequence
+from numbers import Real
+from typing import Any
 
-from dotenv import load_dotenv
-import sys
-from app.lm.reranker_utils import get_reranker_model
-from app.core.logger import logger
-from app.utils.task_utils import add_running_task
-
-load_dotenv()
-# -----------------------------
-# Rerank / TopK 全局常量（不从 state 读取）
-# -----------------------------
-# 动态 TopK 硬上限：最多取前 N 条（<=10）
-RERANK_MAX_TOPK: int = 10
-# 最小 TopK：至少保留前 N 条（>=1，且 <= RERANK_MAX_TOPK）
-RERANK_MIN_TOPK: int = 1
-# 断崖阈值（相对）
-RERANK_GAP_RATIO: float = 0.25
-# 断崖阈值（绝对）
-RERANK_GAP_ABS: float = 0.5 # 最大间断分值
+from app_learning.clients.reranker_utils import get_reranker_model
+from app_learning.core.logger import logger
+from app_learning.query_process.agent.state import QueryGraphState
+from app_learning.utils.task_utils import add_done_task, add_running_task
 
 
-def step_1_merge_rrf_mcp(state):
-    """
-    进行rrf + mcp数据整合
-    :param state:
-    :return:
-    """
-    # 1. state获取不同路的数据
-    rrf_chunks = state.get("rrf_chunks",[])
-    web_search_docs = (
-        state.get("network_searched_docs")
-        or state.get("web_search_docs", [])
-    )
-    # 2. 准备一个列表容器
-    chunks_list = []
-    # 3. 循环进行数据添加
-    # 3.1 local rrf
-    for chunk in rrf_chunks:
-        # chunk {id,distance,entity}
-        # chunk.get("entity") if "entity" in chunk else chunk
-        entity = chunk.get('entity')
-        chunk_id = entity.get('chunk_id')
-        content  = entity.get('content')
-        title = entity.get('title')
-        chunks_list.append({
-            "chunk_id": chunk_id,
-            "text": content,
-            "title":title,
-            "source":"local",
-            "url":""
-        })
-    # 3.2 web   mcp
-    for doc in web_search_docs:
-        text = (
-            doc.get("text")
-            or doc.get("snippet")
-            or doc.get("content")
+# Score no more than this many final records in the answer context. RRF already
+# limits hybrid local candidates, while network fallback may add more records.
+RERANK_MAX_TOP_K = 10
+
+# Keep at least three records when available before applying a score-gap cutoff.
+# Legal answers often need neighboring provisions or more than one authority.
+RERANK_MIN_TOP_K = 3
+
+# After the minimum result count, stop when neighboring normalized scores show
+# either a large absolute drop or a large drop relative to the higher score.
+RERANK_GAP_ABS = 0.25
+RERANK_GAP_RATIO = 0.35
+
+# A single in-process FlagReranker instance can be large. Serializing access
+# avoids duplicate lazy loading and excessive CPU/GPU memory pressure.
+_reranker_lock = asyncio.Lock()
+
+
+def _required_query(state: QueryGraphState) -> str:
+    """Return the standalone query used to score every candidate passage."""
+    query = str(
+        state.get("rewritten_query")
+        or state.get("original_query")
+        or ""
+    ).strip()
+    if not query:
+        raise ValueError("Reranking requires a non-empty query.")
+    return query
+
+
+def _local_document(chunk: dict[str, Any]) -> dict[str, Any] | None:
+    """Flatten one normalized RRF/local hit into answer evidence."""
+    entity = chunk.get("entity")
+    if not isinstance(entity, dict):
+        logger.warning("Skipping local rerank candidate without an entity.")
+        return None
+
+    text = str(entity.get("text") or entity.get("content") or "").strip()
+    if not text:
+        logger.warning(
+            f"Skipping local rerank candidate with empty text: "
+            f"{chunk.get('id', '<unknown>')}"
         )
-        url  = doc.get("url")
-        title = doc.get("title")
-        chunks_list.append({
-            "chunk_id": "",
-            "text": text,
-            "title":title,
-            "source":"web",
-            "url":url
-        })
+        return None
 
-    logger.info(f"多路数据融合，最终结果为:{chunks_list}")
-    return chunks_list
+    chunk_id = str(
+        chunk.get("id")
+        or entity.get("chunk_id")
+        or chunk.get("chunk_id")
+        or ""
+    ).strip()
+    if not chunk_id:
+        raise ValueError("Local rerank candidate is missing chunk_id.")
 
-
-def step_2_rerank_doc_list(doc_list, state):
-    """
-    使用rerank进行精排
-    :param doc_list:
-    :param state:
-    :return:
-    """
-    # 1. 获取原有的问题
-    rewritten_query = state.get("rewritten_query") or state.get("original_query")
-    # 2. 获取问题对应的所有答案
-    text_list = [ doc['text'] for doc in doc_list]
-    # 3. 加载rerank模型
-    rerank = get_reranker_model()
-    # 4. 处理数据 设置 问题 + 答案 成对 -》 装到列表中，调用打分方法
-    # [   [问题,答案]  , (问题，答案) -》 512]
-    questions_pairs = [[rewritten_query, text] for text in text_list]
-    # normalize=True 默认False 分的范围不确定 + 0 -   3  0  -3
-    #                   True  分 缩放到 0 - 1 分
-    # 返回值： [0.93,0.91,0.90,0.39,0.6,0.5,0.4,0.3,0.2,0.1] 成对问题对应的分！ 顺序也是相同
-    scores = rerank.compute_score(questions_pairs,normalize=True)
-    # 5. 将原有的数据添加对应的分
-    doc_list_with_score = []
-
-    for score,item in zip(scores,doc_list):
-        item['score'] = score
-        doc_list_with_score.append(item)
-    # 排序
-    doc_list_with_score.sort(key=lambda x:x['score'],reverse=True)
-    logger.info(f"已经完成排序和打分！最终结果为：{doc_list_with_score}")
-    return doc_list_with_score
+    # Preserve legal metadata from Elasticsearch while replacing retrieval
+    # aliases with the flat schema consumed by answer generation and citations.
+    document = {
+        **entity,
+        "chunk_id": chunk_id,
+        "text": text,
+        "title": str(
+            entity.get("title")
+            or entity.get("article_title")
+            or entity.get("chapter_title")
+            or entity.get("law_title")
+            or ""
+        ).strip(),
+        "source": "local",
+        "url": str(entity.get("url") or "").strip(),
+    }
+    if "rrf_score" in chunk:
+        document["rrf_score"] = chunk["rrf_score"]
+    retrieval_score = chunk.get("score", chunk.get("distance"))
+    if retrieval_score is not None:
+        document["retrieval_score"] = retrieval_score
+    return document
 
 
-def step_3_topk_and_gap(rerank_score_list):
-    """
-    对rerank模型打分以后得有序集合进行再次算法筛选！
-    取出动态的topk元素即可
+def _network_document(document: dict[str, Any]) -> dict[str, Any] | None:
+    """Validate and copy one Tavily/MCP result for cross-encoder scoring."""
+    text = str(
+        document.get("text")
+        or document.get("snippet")
+        or document.get("content")
+        or ""
+    ).strip()
+    if not text:
+        logger.warning("Skipping network rerank candidate with empty text.")
+        return None
+    return {
+        **document,
+        "chunk_id": str(document.get("chunk_id") or ""),
+        "text": text,
+        "title": str(document.get("title") or "").strip(),
+        "source": "web",
+        "url": str(document.get("url") or "").strip(),
+    }
 
-    问题稠密和稀疏向量           =   （问题进行向量混合搜索）
-                                                                    =》 rrf(同源的排序 rank + weight ) => rrf
-    问题+假设性答案稠密和稀疏向量  =   （问题+假设性答案进行向量混合搜索）                                                => rerank => 算法 =》 topk
-                                                                                                     => mcp
-    :param rerank_score_list:
-    :return:
-    """
-    """
-       [
-         {
-               text:内容 snippet content,
-               chunk_id: chunk_id rrf有  mcp None,
-               title: title ,
-               url : rrfNone mcp url ,
-               source: web -> mcp  || local -> rrf ,
-               score: rerank打的分
-         }
-       ]
-    """
-    max_topk  = RERANK_MAX_TOPK   # 至多获取的元素的数量
-    min_topk  = RERANK_MIN_TOPK   # 至少获取的元素数量
-    gap_abs   = RERANK_GAP_ABS    # 断崖的分差    0.9  0.64 =》 0.26 （分）
-    gap_ratio = RERANK_GAP_RATIO  # 断崖的百分比  （1-2）/ 1  =》 0.25 保留
-    # 思路： 两个对比 1 2    2 3  3 4 4 5 （双指针）
-    # 1.思考最大截取数量
-    # topk不应该大于列表长度
-    topk = min(max_topk, len(rerank_score_list))
-    # 2.循环处理数据列表，进行双指针处理和比较
-    if topk > min_topk:
-        # 正常循环 min-1 , topk -1
-        for index in range(min_topk - 1, topk - 1):
-            # 双指针 【前，后】
-            score_1 = rerank_score_list[index].get("score",0.0)
-            score_2 = rerank_score_list[index+1].get("score",0.0)
-            # 算分数的差值 gap
-            gap = score_1 - score_2
-            # 0.9 0.8  0.1 / 0.9
-            # 除法 分母不能为 为0  1e-6 防止为 0
-            #  score_1 = -0.5  score_2 = - 0.8
-            #  0.3 / -0.5 =  -rel
-            #  abs = rel 正值
-            rel = gap / (abs(score_1) + 1e-6)
-            if gap >= gap_abs or rel >= gap_ratio:
-                # 断崖
-                logger.info(f"数据集合{index}和{index+1}的位置发生了断崖，结束循环！！")
-                topk = index + 1 # index下标从0开始 topk对应的截取长度从1
-                break
-    #else:
-        # min_topk = topk  不用管
-        # min_topk 3 > topk 0  list 0
-    # 3.截取确定的数量topk
-    topk_doc_list = rerank_score_list[:topk]
-    # 4.打印日志处理
-    logger.info(f"最终截取的长度：{topk},截取的内容:{topk_doc_list}")
-    # 5.返回结果
-    return topk_doc_list
 
-def node_rerank(state):
+def step_1_merge_local_rrf_and_network_search(state: QueryGraphState) -> list[dict[str, Any]]:
     """
-    节点作用： rrf + mcp -> 精排序 rerank -> chunk - 打分  -> 算法 -> top k
-    算法理解： 算法 （最多10条 最少1条  相对0.25 绝对 0.5）
-             0.93 0.91  0.90 [断崖]  0.39  -》 top 3
-             0.6 0.5 0.4 .....  [归一化 0 -1 ] -》 top 10
-             0.4 (0.1) / 0.4    ||  0.3 (0.1/0.3)  0.2   -》 top 2
-    节点功能：使用 Cross-Encoder 模型对 RRF 后的结果进行精确打分重排。
+    Normalize and deduplicate local and optional network evidence.
+
+    Local records use ``chunk_id`` as their identity. Web records use URL,
+    falling back to title plus text when a provider omits the URL. Preserving
+    the first occurrence keeps the existing RRF/Tavily order before reranking.
     """
-    print("---Rerank处理---")
-    add_running_task(state["session_id"], sys._getframe().f_code.co_name, state.get("is_stream"))
-    # 1. 非同源路的结果合并 （rrf + mcp） 捏到一个集合中
-    """
-      [
-         rrf = {id:chunk_id,distance:0.x,entity:{chunk_id,content,title}}
-         mcp = {snippet: 内容,title:标题,url:关联的文章或者图片的地址}
-         {
-            text:内容 snippet content,
-            chunk_id: chunk_id rrf有  mcp None,
-            title: title ,
-            url : rrfNone mcp url ,
-            source: web -> mcp  || local -> rrf 
-         }
-      ]
-    
-    """
-    doc_list = step_1_merge_rrf_mcp(state)
-    # 2. 启用rerank进行精排 （数据和分）
-    """
-    [
-      {
-            text:内容 snippet content,
-            chunk_id: chunk_id rrf有  mcp None,
-            title: title ,
-            url : rrfNone mcp url ,
-            source: web -> mcp  || local -> rrf ,
-            score: rerank打的分 
-      }
+    local_chunks = state.get("rrf_chunks", [])
+    network_documents = state.get("network_searched_docs", [])
+    if not isinstance(local_chunks, list):
+        raise TypeError("rrf_chunks must be a list.")
+    if not isinstance(network_documents, list):
+        raise TypeError("network_searched_docs must be a list.")
+
+    merged: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+
+    # Step 1: Flatten local RRF records and preserve authoritative ES metadata.
+    for chunk in local_chunks:
+        if not isinstance(chunk, dict):
+            raise TypeError("Every rrf_chunks item must be a dictionary.")
+        document = _local_document(chunk)
+        if document is None:
+            continue
+        identity = ("local", document["chunk_id"])
+        if identity not in seen:
+            seen.add(identity)
+            merged.append(document)
+
+    # Step 2: Normalize network records and prevent duplicate URLs from being
+    # scored repeatedly after the network fallback.
+    for raw_document in network_documents:
+        if not isinstance(raw_document, dict):
+            raise TypeError(
+                "Every network_searched_docs item must be a dictionary."
+            )
+        document = _network_document(raw_document)
+        if document is None:
+            continue
+        web_identity = document["url"] or (
+            f"{document['title']}\n{document['text']}"
+        )
+        identity = ("web", web_identity)
+        if identity not in seen:
+            seen.add(identity)
+            merged.append(document)
+
+    logger.info(
+        f"Prepared reranker candidates: local={len(local_chunks)}, "
+        f"network={len(network_documents)}, unique_usable={len(merged)}"
+    )
+    return merged
+
+
+def _normalize_scores(raw_scores: Any, expected_count: int) -> list[float]:
+    """Convert FlagEmbedding output to a validated list of finite floats."""
+    if hasattr(raw_scores, "tolist"):
+        raw_scores = raw_scores.tolist()
+    if expected_count == 1 and isinstance(raw_scores, Real):
+        raw_scores = [raw_scores]
+
+    if not isinstance(raw_scores, (list, tuple)):
+        raise TypeError("Reranker scores must be a list, tuple, or scalar.")
+    if len(raw_scores) != expected_count:
+        raise ValueError(
+            "Reranker score count does not match candidate count: "
+            f"expected={expected_count}, received={len(raw_scores)}."
+        )
+
+    scores: list[float] = []
+    for raw_score in raw_scores:
+        if (
+            not isinstance(raw_score, Real)
+            or isinstance(raw_score, bool)
+        ):
+            raise TypeError("Every reranker score must be numeric.")
+        score = float(raw_score)
+        if not math.isfinite(score):
+            raise ValueError("Reranker returned a non-finite score.")
+        if not 0.0 <= score <= 1.0:
+            raise ValueError(
+                "Normalized reranker score must be between 0 and 1."
+            )
+        scores.append(score)
+    return scores
+
+
+async def step_2_rerank_doc_list(
+    documents: Sequence[dict[str, Any]],
+    state: QueryGraphState,
+) -> list[dict[str, Any]]:
+    """Score every query-document pair and return descending copies."""
+    if not documents:
+        return []
+    query = _required_query(state)
+    pairs = [[query, document["text"]] for document in documents]
+
+    # Loading and inference are both synchronous in FlagEmbedding. Execute
+    # them together in a worker thread while serializing access to the model.
+    def compute_scores() -> Any:
+        reranker = get_reranker_model()
+        return reranker.compute_score(pairs, normalize=True)
+
+    async with _reranker_lock:
+        raw_scores = await asyncio.to_thread(compute_scores)
+    scores = _normalize_scores(raw_scores, len(documents))
+
+    # Copy each candidate before adding the cross-encoder score. Retrieval
+    # lists in state remain unchanged for diagnostics and reproducibility.
+    scored_documents = [
+        {
+            **document,
+            "score": score,
+        }
+        for document, score in zip(documents, scores, strict=True)
     ]
-    """
-    rerank_score_list = step_2_rerank_doc_list(doc_list,state)
-    # 3. 启动算法进行放断崖以及topk处理  0.9  0.89  0.35
-    final_doc_list = step_3_topk_and_gap(rerank_score_list)
-    # 4. 结果装到state中即可
-    state["reranked_docs"] = final_doc_list
-    add_done_task(state['session_id'], sys._getframe().f_code.co_name, state.get("is_stream"))
-    return state
+    scored_documents.sort(key=lambda document: document["score"], reverse=True)
+    return scored_documents
+
+
+def step_3_topk_and_gap(
+    reranked_documents: Sequence[dict[str, Any]],
+    *,
+    max_top_k: int = RERANK_MAX_TOP_K,
+    min_top_k: int = RERANK_MIN_TOP_K,
+    gap_abs: float = RERANK_GAP_ABS,
+    gap_ratio: float = RERANK_GAP_RATIO,
+) -> list[dict[str, Any]]:
+    """Keep a bounded top set and stop after a meaningful score cliff."""
+    if max_top_k <= 0:
+        raise ValueError("max_top_k must be greater than zero.")
+    if min_top_k <= 0 or min_top_k > max_top_k:
+        raise ValueError("min_top_k must be between 1 and max_top_k.")
+    if gap_abs < 0 or gap_ratio < 0:
+        raise ValueError("Gap thresholds must not be negative.")
+
+    retained_count = min(max_top_k, len(reranked_documents))
+    if retained_count > min_top_k:
+        # Begin comparisons only after the minimum evidence count. For example,
+        # index=2 compares the third and fourth results when min_top_k is 3.
+        for index in range(min_top_k - 1, retained_count - 1):
+            current_score = float(reranked_documents[index]["score"])
+            next_score = float(reranked_documents[index + 1]["score"])
+            absolute_gap = current_score - next_score
+            relative_gap = absolute_gap / max(abs(current_score), 1e-12)
+            if absolute_gap >= gap_abs or relative_gap >= gap_ratio:
+                retained_count = index + 1
+                break
+
+    # Return fresh dictionaries so callers cannot mutate the scored input list.
+    return [dict(document) for document in reranked_documents[:retained_count]]
+
+
+async def node_rerank(
+    state: QueryGraphState,
+) -> dict[str, list[dict[str, Any]]]:
+    """Rerank available legal evidence and return the final candidate set."""
+    # Step 1: Validate session metadata and register expensive model work.
+    function_name = sys._getframe().f_code.co_name
+    session_id = str(state.get("session_id") or "unknown")
+    is_stream = bool(state.get("is_stream", False))
+    add_running_task(session_id, function_name, is_stream)
+
+    try:
+        # Step 2: Flatten local RRF hits and optional network results into one
+        # deduplicated schema containing text, title, source, URL, and metadata.
+        candidates = step_1_merge_local_rrf_and_network_search(state)
+
+        # Step 3: Cross-encode every query/document pair asynchronously and
+        # sort candidates by normalized relevance score from highest to lowest.
+        scored_candidates = await step_2_rerank_doc_list(candidates, state)
+
+        # Step 4: Limit answer context and remove the low-scoring tail after a
+        # clear score cliff, while preserving minimum legal context when present.
+        final_documents = step_3_topk_and_gap(scored_candidates)
+
+        # Step 5: Log compact diagnostics. Full legal passages are intentionally
+        # omitted because they can be long and may contain sensitive user data.
+        logger.info(
+            f"Reranking completed: session_id={session_id}, "
+            f"candidates={len(candidates)}, retained={len(final_documents)}, "
+            f"scores={[document['score'] for document in final_documents]}"
+        )
+
+        # Step 6: Complete progress tracking and update only this node's field.
+        add_done_task(session_id, function_name, is_stream)
+        return {"reranked_docs": final_documents}
+    except Exception:
+        logger.exception(f"Reranking failed: session_id={session_id}")
+        raise
 
 
 if __name__ == "__main__":
-    print("\n" + "=" * 50)
-    print(">>> 启动 node_rerank 本地测试")
-    print("=" * 50)
+    async def _manual_test() -> None:
+        example_state: QueryGraphState = {  # type: ignore[typeddict-item]
+            "session_id": "test_rerank_session",
+            "original_query": "When may personal data be processed lawfully?",
+            "rewritten_query": "When may personal data be processed lawfully?",
+            "is_stream": False,
+            "rrf_chunks": [
+                {
+                    "id": "gdpr:article_6:paragraph_1",
+                    "rrf_score": 0.032,
+                    "entity": {
+                        "chunk_id": "gdpr:article_6:paragraph_1",
+                        "law_title": "General Data Protection Regulation",
+                        "article_title": "Lawfulness of processing",
+                        "text": "Processing shall be lawful only if a legal basis applies.",
+                    },
+                }
+            ],
+            "network_searched_docs": [],
+        }
+        print(await node_rerank(example_state))
 
-    # 1. 模拟数据
-    # 1.1 RRF 本地文档数据
-    mock_rrf_chunks = [
-        {"entity":{"chunk_id": "local_1", "content": "RRF是一种倒数排名融合算法", "title": "算法介绍", "score": 0.9}},
-        {"entity":{"chunk_id": "local_2", "content": "BGE是一个强大的重排序模型", "title": "模型介绍", "score": 0.8}},
-        {"entity":{"chunk_id": "local_3", "content": "无关的测试文档内容", "title": "测试文档", "score": 0.1}}  # 预期低分
-    ]
-
-    # 1.2 MCP 联网搜索数据
-    mock_web_docs = [
-        {"title": "Rerank技术详解", "url": "http://web.com/1", "snippet": "Rerank即重排序，常用于RAG系统的第二阶段"},
-        {"title": "无关网页", "url": "http://web.com/2", "snippet": "今天天气不错，适合出去游玩"}  # 预期低分
-    ]
-
-    mock_state = {
-        "session_id": "test_rerank_session",
-        "rewritten_query": "什么是RRF和Rerank？",  # 查询意图：想了解这两个算法
-        "rrf_chunks": mock_rrf_chunks,
-        "web_search_docs": mock_web_docs,
-        "is_stream": False
-    }
-
-    try:
-        # 运行节点
-        result = node_rerank(mock_state)
-        reranked = result.get("reranked_docs", [])
-
-        print("\n" + "=" * 50)
-        print(">>> 测试结果摘要:")
-        print(f"输入文档总数: {len(mock_rrf_chunks) + len(mock_web_docs)}")
-        print(f"输出文档总数: {len(reranked)}")
-        print("-" * 30)
-
-        print("最终排名:")
-        for i, doc in enumerate(reranked, 1):
-            print(f"Rank {i}: Source={doc.get('source')}, Score={doc.get('score'):.4f}, Text={doc.get('text')[:20]}...")
-
-        # 验证逻辑：
-        # 预期 "local_1", "local_2", "Rerank技术详解" 分数较高
-        # 预期 "local_3", "无关网页" 分数较低，可能被截断或排在最后
-
-        top1_score = reranked[0].get("score")
-        if top1_score > 0:
-            print("\n[PASS] Rerank 打分正常")
-        else:
-            print("\n[FAIL] Rerank 打分异常 (均为0或负数)")
-
-        print("=" * 50)
-
-    except Exception as e:
-        logger.exception(f"测试运行期间发生未捕获异常: {e}")
+    asyncio.run(_manual_test())

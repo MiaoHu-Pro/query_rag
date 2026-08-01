@@ -48,6 +48,20 @@ async def node_import_es(
     try:
         await repository.ensure_index()
         success_count = await repository.bulk_upsert(chunks)
+
+        chunk_ids_by_law: dict[str, list[str]] = {}
+        for chunk in chunks:
+            chunk_ids_by_law.setdefault(
+                chunk["law_id"],
+                [],
+            ).append(chunk["chunk_id"])
+
+        deleted_stale_count = 0
+        for law_id, chunk_ids in chunk_ids_by_law.items():
+            deleted_stale_count += await repository.delete_stale_records(
+                law_id,
+                chunk_ids,
+            )
     except Exception:
         logger.exception(
             f"Elasticsearch import failed. task_id={task_id}"
@@ -57,13 +71,14 @@ async def node_import_es(
     logger.info(
         f"Elasticsearch import completed. "
         f"task_id={task_id}, index={repository.index_name}, "
-        f"count={success_count}"
+        f"count={success_count}, stale_deleted={deleted_stale_count}"
     )
     add_done_task(task_id, function_name)
 
     return {
         "es_import_success": True,
         "es_imported_count": success_count,
+        "es_deleted_stale_count": deleted_stale_count,
         "es_index_name": repository.index_name,
         "es_import_error": "",
     }

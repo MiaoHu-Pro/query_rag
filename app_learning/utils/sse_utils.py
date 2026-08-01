@@ -7,7 +7,7 @@ from fastapi import Request
 
 class SSEEvent:
     READY = "ready"         # 连接建立
-    PROGRESS = "progress"   # 任务节点进度
+    PROGRESS = "progress"   # 任务节点进度, status, exectue node, have complete node
     DELTA = "delta"         # LLM 流式输出增量
     FINAL = "final"         # 最终完整答案
     ERROR = "error"         # 错误信息

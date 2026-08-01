@@ -6,6 +6,7 @@ import {
   nextTick,
   onBeforeUnmount,
   onMounted,
+  reactive,
   ref,
 } from 'vue'
 import { RouterLink } from 'vue-router'
@@ -207,13 +208,20 @@ const openEventStream = (
       ? payload.running_list
       : []
     assistantMessage.progress = { ...progress }
-    updateActivity(activityId, submittedQuery, 'processing', progress, startedAt)
+    updateActivity(
+      activityId,
+      submittedQuery,
+      payload.status === 'completed' ? 'completed' : 'processing',
+      progress,
+      startedAt,
+      assistantMessage.content.length,
+    )
 
     if (payload.status === 'completed') {
       window.clearTimeout(completedTimer)
-      completedTimer = window.setTimeout(() => {
-        if (!assistantMessage.pending) return
-        activeEventSource?.close()
+      activeEventSource?.close()
+      activeEventSource = null
+      if (assistantMessage.pending) {
         finishAssistantMessage(
           assistantMessage,
           activityId,
@@ -222,7 +230,7 @@ const openEventStream = (
           progress,
           startedAt,
         )
-      }, 500)
+      }
     }
   })
 
@@ -236,7 +244,6 @@ const openEventStream = (
   const handleFinal = (event: Event) => {
     window.clearTimeout(completedTimer)
     const payload = JSON.parse((event as MessageEvent).data || '{}')
-    activeEventSource?.close()
     finishAssistantMessage(
       assistantMessage,
       activityId,
@@ -247,6 +254,14 @@ const openEventStream = (
       '',
       payload.image_urls || [],
     )
+
+    // Keep the stream open briefly so run_query_graph can publish its final
+    // "completed" progress event after LangGraph returns. This prevents the
+    // backend queue from being removed before the terminal status is sent.
+    completedTimer = window.setTimeout(() => {
+      activeEventSource?.close()
+      activeEventSource = null
+    }, 2_000)
   }
 
   activeEventSource.addEventListener('final', handleFinal)
@@ -286,14 +301,18 @@ const sendQuery = async (suggestion?: string) => {
     done: [],
     running: ['Preparing legal research'],
   }
-  const assistantMessage: ChatMessage = {
+  // Keep the object reactive because SSE handlers mutate this same reference
+  // after it has been inserted into the messages array. A plain object would
+  // update in memory without invalidating renderedMessages, leaving the GUI
+  // stuck on its initial "Preparing legal research" state.
+  const assistantMessage = reactive<ChatMessage>({
     id: makeId(),
     role: 'assistant',
     content: '',
     timestamp: startedAt,
     pending: true,
     progress: initialProgress,
-  }
+  })
   messages.value.push(
     {
       id: makeId(),

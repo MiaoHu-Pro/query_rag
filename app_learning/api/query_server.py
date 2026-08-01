@@ -1,5 +1,6 @@
 
-# 6个接口  健康状态 返回页面  发起提问   sse长连接  查看历史对话  清空历史对话
+# Query API endpoints: health, chat page, query submission, SSE streaming,
+# conversation-history retrieval, and conversation-history deletion.
 from pathlib import Path
 import uuid
 import uvicorn
@@ -17,10 +18,10 @@ from app_learning.clients.mongo_utils import get_recent_messages, clear_history
 from app_learning.query_process.agent.query_main_graph import query_app
 
 
-# 定义fastapi对象
+# Create the FastAPI application.
 app = FastAPI(title="Legal Complance", description="Legal Complance Assistant")
 
-# 跨域配置
+# Configure cross-origin access for the separately hosted Vue frontend.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -28,24 +29,27 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# 健康状态
+# Report whether the query API process is available.
 @app.get("/health")
 async def health():
-    logger.info(f"触发后台检测检查接口，数据一切正常！！")
+    logger.info("Query API health check completed successfully.")
     return {"status": "ok"}
 
 
-# 返回chat.html
+# Return the standalone legal-compliance chat template.
 @app.get("/chat.html")
 async def chat_html():
-    # 查找chat.html页面的地址
+    # Resolve the template from the project root rather than the process CWD.
     chat_html_path  = PROJECT_ROOT / 'rag_quey_frontend' / 'templates' / 'legal-compliance.html'
     if not chat_html_path.exists():
-        raise HTTPException(status_code=404, detail="chat.html文件不存在")
+        raise HTTPException(
+            status_code=404,
+            detail="The legal-compliance chat template was not found.",
+        )
     return FileResponse(chat_html_path)
 
 
-# 发起提问接口
+# Validate query-submission parameters received from the frontend.
 # Object of the receiving parameter from front end
 class QueryRequest(BaseModel):
     query: str = Field(..., title="The query content must be passed on.")
@@ -54,8 +58,12 @@ class QueryRequest(BaseModel):
 
 
 async def run_query_graph(query: str, session_id: str, is_stream: bool):
-    # 一会回调用 main_graph执行
-    # 本次任务开启了！ is_stream = True 把结果加入到队列，sse可以取到
+    # A session ID represents a conversation and is intentionally reused for
+    # follow-up questions. Task progress, however, belongs to one query only.
+    # Clear the previous query's running/done lists and cached result before
+    # publishing the new processing state; MongoDB conversation history is not
+    # affected by this in-memory reset.
+    clear_task(session_id)
     update_task_status(session_id, "processing", is_stream)
 
     state = create_query_default_state(
@@ -65,21 +73,23 @@ async def run_query_graph(query: str, session_id: str, is_stream: bool):
     )
     try:
         await query_app.ainvoke(state)
-        # 本次任务开启了！ is_stream = True 把结果加入到队列，sse可以取到
+        # Publish the terminal task status to SSE clients when streaming.
         update_task_status(session_id, "completed", is_stream)
     except Exception as e:
-        logger.exception(f"---session_id = {session_id},查询流程出现异常！！{str(e)}")
-        # 修改 event = process
+        logger.exception(
+            f"Query workflow failed: session_id={session_id}, error={e}"
+        )
+        # Mark the task as failed before publishing the error event.
         update_task_status(session_id, "failed", is_stream)
-        # 推送指定类型的事件
+        # Send a typed SSE error event to the active session stream.
         push_to_session(session_id, SSEEvent.ERROR, {"error": str(e)})
 
 
-@app.post("/query")  # client -》 send a query -》 Langgraph is started to process -》 search result -》 return result!
+@app.post("/query")  # Client -> LangGraph -> retrieval -> response.
 async def query(request: QueryRequest, background_tasks: BackgroundTasks):
     """
     :param request:
-    :param background_tasks: 异步执行函数  is_stream = True
+    :param background_tasks: Runs the graph after returning a streaming task ID.
     :return:
     """
 
@@ -87,31 +97,33 @@ async def query(request: QueryRequest, background_tasks: BackgroundTasks):
     query = request.query
     session_id = request.session_id or str(uuid.uuid4())
     is_stream = request.is_stream
-    # 判断是不是流式处理 （异步 -》 先返回一个结果 开始处理 | 后台运行图，结果向前端推送）
+    # Streaming mode immediately returns the session ID, runs the graph in the
+    # background, and publishes progress and answer events through SSE.
     if is_stream:
-        # 只要开启流式处理，我们业务中就是将数据，插入到队列中！ {session_id , queue [update_task_state , add_running_task,add_done_list]}
-        # 创建当前session_id对应的队列 =》 _session_stream
-        # 每个session_id, 对应一个queue, 用来存储每个函数处理的过程记录
+        # Register one in-memory event queue for this session before scheduling
+        # the graph, ensuring early progress events are not lost.
         create_sse_queue(session_id)
-        # 异步执行  立即返回结果前端 || 中间的过程 sse 一点一点推送给前端
+        # FastAPI executes this task after the HTTP response has been sent.
         background_tasks.add_task(run_query_graph, query, session_id, is_stream)
 
         logger.info(f"For query:{query}, Asynchronous and streaming processing have been enabled!")
         return {
             "session_id": session_id,
-            "message": "本次查询处理中...."
+            "message": "The query is being processed."
         }
     else:
-        # 同步执行
+        # Synchronous mode waits for the complete graph result.
         await run_query_graph(query, session_id, is_stream)
-        # 获取最后一个节点插入的结果！ node_answer_output (answer)
-        answer = get_task_result(session_id,"answer")  # task_utils 封装的一个存储会话结果函数
-        # 返回对应的json数据即可
-        logger.info(f"query:{query}开启同步处理！处理结果为：{answer}!")
+        # node_answer_output stores the final non-streaming answer by session.
+        answer = get_task_result(session_id,"answer")
+        logger.info(
+            f"Synchronous query completed: session_id={session_id}, "
+            f"answer_characters={len(answer)}"
+        )
         return {
             "answer": answer,
             "session_id": session_id,
-            "message": "本次查询处理完毕！",
+            "message": "The query completed successfully.",
             "done_list": []
         }
 
@@ -120,13 +132,20 @@ async def query(request: QueryRequest, background_tasks: BackgroundTasks):
 async def stream(session_id: str,request:Request):
     """
     :param session_id:
-    :param request: 前端的原生请求对象，可以判断是否断开连接！！
+    :param request: Native request used to detect client disconnection.
     :return:
     """
-    logger.info(f"session_id = {session_id}客户端，已经和后台建立了长连接！")
+    logger.info(
+        f"SSE connection established: session_id={session_id}"
+    )
     return StreamingResponse(
         sse_generator(session_id,request),
-        media_type="text/event-stream"
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
     )
 
 
@@ -134,16 +153,20 @@ async def stream(session_id: str,request:Request):
 async def history(session_id: str,limit: int = 10):
     """
     :param session_id:
-    :param limit: 切割的数量
+    :param limit: Maximum number of recent messages to return.
     :return:
     """
-    # 获取历史对话
+    # Retrieve recent messages in chronological display order.
     chats = await get_recent_messages(session_id, limit)
-    # chat mongodb _id -> ObjectId -> 不能直接序列化 json
+    # MongoDB ObjectId values are normalized by the history repository before
+    # FastAPI serializes this response.
     # items = []
     # for chat in chats:
     #     items.append(chat)
-    logger.info(f"查询历史对话，session_id = {session_id}成功！查询数据为：{chats}")
+    logger.info(
+        f"Conversation history retrieved: session_id={session_id}, "
+        f"messages={len(chats)}"
+    )
     return {
         "session_id":session_id,
         "items": chats
@@ -155,12 +178,15 @@ async def delete_history(session_id: str):
     :param session_id:
     :return:
     """
-    # 删除历史对话
+    # Delete only persisted chat history for this conversation session.
     delete_count = await clear_history(session_id)
-    logger.info(f"删除历史对话，session_id = {session_id}成功,删除数量：{delete_count}！")
+    logger.info(
+        f"Conversation history deleted: session_id={session_id}, "
+        f"deleted_messages={delete_count}"
+    )
     return {
         "deleted_count":delete_count,
-        "message": f"{session_id}聊天记录删除成功！"
+        "message": f"Conversation history deleted for session {session_id}."
     }
 
 

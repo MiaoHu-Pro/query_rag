@@ -25,7 +25,10 @@ The node runs four explicit steps:
         |     Normalize text and validate IDs, record types, uniqueness, and
         |     parent-child relationships. This step does not split text again.
         |
-        |-- step_4_backup_chunks
+        |-- step_4_add_content_hashes
+        |     Add a shared document hash and one structural hash per chunk.
+        |
+        |-- step_5_backup_chunks
         |     Save the final records as chunks.json for inspection.
         |
         v
@@ -53,6 +56,10 @@ from typing import Any
 
 from app_learning.import_process.agent.state import ImportGraphState, ChunkRecord
 from app_learning.core.logger import logger
+from app_learning.utils.content_hash import (
+    calculate_chunk_hash,
+    calculate_document_hash,
+)
 from app_learning.utils.task_utils import add_running_task, add_done_task
 
 
@@ -1165,7 +1172,26 @@ def step_3_refine_chunks(chunks: list[ChunkRecord]) -> list[ChunkRecord]:
     return refined_chunks
 
 
-def step_4_backup_chunks(state: ImportGraphState, sections: list[dict[str, Any]]) -> None:
+def step_4_add_content_hashes(
+    chunks: list[ChunkRecord],
+    md_content: str,
+) -> str:
+    """
+    Add deterministic document and chunk fingerprints to every legal record.
+
+    The same document hash is copied to all parents and children. Each chunk
+    receives its own hash based on stable identity metadata and authoritative
+    text. Hashes are metadata; stable legal ``chunk_id`` values remain the
+    Elasticsearch document IDs and Milvus primary keys.
+    """
+    document_hash = calculate_document_hash(md_content)
+    for chunk in chunks:
+        chunk["document_hash"] = document_hash
+        chunk["chunk_hash"] = calculate_chunk_hash(chunk)
+    return document_hash
+
+
+def step_5_backup_chunks(state: ImportGraphState, sections: list[dict[str, Any]]) -> None:
     """
     Persist validated chunks as ``chunks.json`` for inspection and debugging.
 
@@ -1213,19 +1239,24 @@ def node_document_split(state: ImportGraphState) -> ImportGraphState:
     # 5. Normalize and validate IDs, text, record types, and parent links.
     chunks = step_3_refine_chunks(chunks)
 
-    # 6. Publish chunks to graph state and save the reviewable intermediate file.
-    state["chunks"] = chunks
-    step_4_backup_chunks(state, chunks)
+    # 6. Add deterministic fingerprints for database idempotency and auditing.
+    document_hash = step_4_add_content_hashes(chunks, md_content)
 
-    # 7. Report output composition for ingestion monitoring.
+    # 7. Publish chunks to graph state and save the reviewable intermediate file.
+    state["document_hash"] = document_hash
+    state["chunks"] = chunks
+    step_5_backup_chunks(state, chunks)
+
+    # 8. Report output composition for ingestion monitoring.
     parent_count = sum(1 for chunk in chunks if chunk.get("record_type") == "parent")
     child_count = sum(1 for chunk in chunks if chunk.get("record_type") == "child")
     logger.info(
         f"Law document split completed. law_id={context.law_id}, "
-        f"parents={parent_count}, children={child_count}, total={len(chunks)}"
+        f"document_hash={document_hash}, parents={parent_count}, "
+        f"children={child_count}, total={len(chunks)}"
     )
 
-    # 8. Log successful completion and move this task from running to done.
+    # 9. Log successful completion and move this task from running to done.
     logger.info(f">>> [{function_name}] Finished. Current state: {state}")
     add_done_task(state["task_id"], function_name)
     return state

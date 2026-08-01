@@ -126,13 +126,9 @@ class HistoryMongoTool:
             database = client[self.db_name]
             collection = database[self.COLLECTION_NAME]
 
-            """
-            creates a compound MongoDB index containing two fields:
-            - await: MongoDB performs the operation asynchronously.
-            - session_id, ASCENDING: groups/indexes records by session ID in ascending order.
-            - ts, DESCENDING: within each session, indexes newest messages first.
-            - name=...: assigns a readable name to the index.
-            """
+            # This compound index matches get_recent_messages(): first filter
+            # one session, then read that session's newest timestamps. Naming
+            # the index also makes MongoDB administration easier.
             await collection.create_index(
                 [
                     ("session_id", ASCENDING),
@@ -194,7 +190,8 @@ class HistoryMongoTool:
         role: str,
         text: str,
         rewritten_query: str = "",
-        item_names: Sequence[str] | None = None,
+        query_key_terms: Sequence[str] | None = None,
+        image_urls: list[str] | None = None,
         message_id: str | None = None,
     ) -> str:
         """
@@ -219,7 +216,8 @@ class HistoryMongoTool:
             "role": normalized_role,
             "text": self._required_text(text, "text"),
             "rewritten_query": str(rewritten_query or "").strip(),
-            "item_names": self._normalize_string_list(item_names),
+            "query_key_terms": self._normalize_string_list(query_key_terms),
+            "image_urls": self._normalize_string_list(image_urls),
             "ts": datetime.now(timezone.utc),
         }
         collection = self._require_collection()
@@ -239,10 +237,10 @@ class HistoryMongoTool:
         result = await collection.insert_one(document)
         return str(result.inserted_id)
 
-    async def update_message_item_names(
+    async def update_message_query_key_terms(
         self,
         ids: Sequence[str],
-        item_names: Sequence[str],
+        query_key_terms: Sequence[str],
     ) -> int:
         """Set legal item/law names on selected history messages."""
         object_ids = [self._object_id(value) for value in ids]
@@ -251,7 +249,7 @@ class HistoryMongoTool:
 
         result = await self._require_collection().update_many(
             {"_id": {"$in": object_ids}},
-            {"$set": {"item_names": self._normalize_string_list(item_names)}},
+            {"$set": {"query_key_terms": self._normalize_string_list(query_key_terms)}},
         )
         return int(result.modified_count)
 
@@ -415,7 +413,8 @@ async def save_chat_message(
     role: str,
     text: str,
     rewritten_query: str = "",
-    item_names: Sequence[str] | None = None,
+    query_key_terms: Sequence[str] | None = None,
+    image_urls: list | None = None,
     message_id: str | None = None,
 ) -> str:
     """Compatibility helper for inserting or updating one message."""
@@ -425,18 +424,19 @@ async def save_chat_message(
         role=role,
         text=text,
         rewritten_query=rewritten_query,
-        item_names=item_names,
+        query_key_terms=query_key_terms,
+        image_urls=image_urls,
         message_id=message_id,
     )
 
 
-async def update_message_item_names(
+async def update_message_query_key_terms(
     ids: Sequence[str],
-    item_names: Sequence[str],
+    query_key_terms: Sequence[str],
 ) -> int:
     """Compatibility helper for updating message metadata."""
     tool = await get_history_mongo_tool()
-    return await tool.update_message_item_names(ids, item_names)
+    return await tool.update_message_query_key_terms(ids, query_key_terms)
 
 
 async def get_recent_messages(

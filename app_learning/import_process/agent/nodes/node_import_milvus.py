@@ -76,6 +76,20 @@ async def node_import_milvus(
     try:
         await repository.ensure_collection()
         success_count = await repository.bulk_upsert(embedding_records)
+
+        chunk_ids_by_law: dict[str, list[str]] = {}
+        for record in embedding_records:
+            chunk_ids_by_law.setdefault(
+                record["law_id"],
+                [],
+            ).append(record["chunk_id"])
+
+        deleted_stale_count = 0
+        for law_id, chunk_ids in chunk_ids_by_law.items():
+            deleted_stale_count += await repository.delete_stale_records(
+                law_id,
+                chunk_ids,
+            )
     except Exception as exc:
         state["milvus_import_success"] = False
         state["milvus_imported_count"] = 0
@@ -89,13 +103,14 @@ async def node_import_milvus(
     logger.info(
         f"Milvus import completed. "
         f"task_id={task_id}, collection={repository.collection_name}, "
-        f"count={success_count}"
+        f"count={success_count}, stale_deleted={deleted_stale_count}"
     )
     add_done_task(task_id, function_name)
 
     return {
         "milvus_import_success": True,
         "milvus_imported_count": success_count,
+        "milvus_deleted_stale_count": deleted_stale_count,
         "milvus_collection_name": repository.collection_name,
         "milvus_import_error": "",
     }
