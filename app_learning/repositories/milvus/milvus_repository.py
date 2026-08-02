@@ -104,11 +104,15 @@ class MilvusRepository:
         for field_config in meta_config.milvus_vector_fields():
             if not field_config.index_type:
                 continue
-
+            # build index for the column of dense_vector
             index_params.add_index(
+                # which one colum is need to add index
                 field_name=field_config.name,
+                # index name
                 index_name=f"{field_config.name}_index",
+                # the algriam is used to do search
                 index_type=field_config.index_type,
+                # similary compution mothed
                 metric_type=field_config.metric_type,
                 params=dict(field_config.index_params),
             )

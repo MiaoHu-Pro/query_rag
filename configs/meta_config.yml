@@ -311,8 +311,8 @@ milvus_meta:
     required: true
     # bge-base-en-v1.5 uses 768. Set EMBEDDING_DIMENSION=1024 for BGE-M3.
     dimension: ${oc.env:EMBEDDING_DIMENSION,768}
-    metric_type: COSINE
-    index_type: HNSW
+    metric_type: COSINE # using Cosine to do similarly computation
+    index_type: HNSW   #  which one index is used? HNSW
     index_params:
-      M: 16
+      M: 16 # how many neighbours for one node
       efConstruction: 200
